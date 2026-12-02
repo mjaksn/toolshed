@@ -14,6 +14,32 @@ no package here, no shared library, no root build, and nothing to install.
 The test of whether something belongs is in the README, and it is worth reading
 before adding anything, because the interesting half of it is what to keep out.
 
+## Data sensitivity: Level 3
+
+This project holds credentials for other systems, or creates data that is
+private in itself. Assume any real configuration, state or output file from
+a running copy contains secrets.
+
+- Never write a real credential, token, key or private record into the
+  repository, a commit message, an issue, a pull request, a log line or a
+  test fixture. Examples use values that are obviously fake.
+- Do not print, log or quote a secret. When a file that may hold one has to
+  be read, report its key names and structure and leave the values out.
+- Call out, for the author to review, any change to how a secret is stored,
+  transmitted, logged or displayed.
+- If a real secret is found in the tree or in the history, stop and tell the
+  author. It has to be rotated, not only removed.
+- Screenshots, sample output, logs, captures and fixtures taken from the
+  author's own running of the software are personal data. Scrutinise every
+  one before it is published anywhere, and prefer synthetic data.
+- Real data is shared only after a case by case check of exactly what will
+  be shared, or through an established anonymisation process for that data
+  source. Do not decide this alone: ask the author.
+- Before adding code, assets or data that somebody else wrote, check that its
+  licence allows the use and is compatible with this project's own licence.
+  Keep the notices the licence requires, record the source and version, and
+  add nothing whose licence or origin is unknown.
+
 ## Layout
 
 One directory per tool at the top level, named after the tool, each one
