@@ -66,6 +66,11 @@ a repository of its own goes in here.
   file and optionally forwarding a summary to syslog and the whole message, as
   JSON, to a webhook, for the devices that can only report by sending mail.
   Standard library only.
+- [ublox-gps](ublox-gps/), a Python command line for a u-blox GPS receiver on
+  a serial port, the kind sold on small boards as NEO-6M: it shows the fix,
+  the time and the satellites, says which chip the board really carries and
+  how it is set up, and sets the fix rate, the movement model and the
+  sentences sent. Needs pyserial.
 - [WinEvents](WinEvents/), a small Tk viewer for the classic Windows event logs,
   written while learning how Windows stores them: the log list comes out of the
   registry and the message text is assembled from the source's message DLL.
@@ -130,7 +135,7 @@ A tool with no `ci.json` is not checked, and most will not have one. There is
 no penalty for that, and nothing at the root has to be edited either way: the
 workflow finds the tools by looking, never from a list.
 
-Fourteen tools have a check now. `dispatch-desk` runs PSScriptAnalyzer, fetched
+Fifteen tools have a check now. `dispatch-desk` runs PSScriptAnalyzer, fetched
 from the gallery and verified against a recorded hash rather than installed, so
 what the check ran against is the same module every time. That is the same
 arrangement the tool already uses for powershell-yaml at run time, and for the
@@ -141,16 +146,18 @@ same way and then run their own tests, written in plain PowerShell.
 `BasicUpsAdapter` runs its own test suite under `node --test`, with nothing to
 install first. `WinEvents` installs its test dependencies, pinned by version and
 hash, and runs `pytest`. `lock-hashes`, `ha-rest-yaml`, `smtp-sink`,
-`ReceiveFile` and `cube-lite-ddp` run their own tests under `unittest`, with
-nothing to install; `smtp-sink` and `ReceiveFile` start their real servers on
-the loopback address and talk to them in SMTP and HTTP, and `cube-lite-ddp`
-runs its bridge there against a stand-in lamp, so none of the three needs a
-network or privileges. `easy-systemd`
+`ReceiveFile`, `cube-lite-ddp` and `ublox-gps` run their own tests under
+`unittest`, with nothing to install; `smtp-sink` and `ReceiveFile` start their
+real servers on the loopback address and talk to them in SMTP and HTTP, and
+`cube-lite-ddp` runs its bridge there against a stand-in lamp, so none of the
+three needs a network or privileges, and `ublox-gps` runs its commands
+against a stand-in serial port that answers as a real receiver did, so it
+needs neither a receiver nor pyserial. `easy-systemd`
 and `lid-ignore` are the exceptions to that: the first installs, restarts and
 removes real services on the runner's own systemd and checks what each one
 ends up running, and the second writes the logind drop-in, restarts logind and
 configures a throwaway user, then puts everything back as it was; both need
-root, which they take with `sudo`. Those last nine each keep the command in a
+root, which they take with `sudo`. Those last ten each keep the command in a
 `check.sh` beside its `ci.json`, so the check CI runs is one a person can run
 too.
 
