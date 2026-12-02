@@ -22,10 +22,11 @@ no time yet  no fix
 ```
 
 The position is latitude and longitude in decimal degrees, south and west
-negative, then the height above sea level and the speed over the ground. A
-receiver indoors usually stays on the first line: it needs a view of the sky,
-and from cold it takes about half a minute under an open one to work out
-where it is, longer by a window.
+negative, then the height above sea level and the speed over the ground. With
+only three satellites the receiver gives a 2D fix, and the height beside one
+is its guess, not a measurement. A receiver indoors usually stays on the
+first line: it needs a view of the sky, and from cold it takes about half a
+minute under an open one to work out where it is, longer by a window.
 
 ## What it needs
 
@@ -189,9 +190,17 @@ depends on it says the receiver did not answer.
 ## What has and has not been tried
 
 Every command that listens or asks was run against a real receiver, a u-blox
-7 with ROM firmware 1.00 on its own USB port, indoors, where it had no fix. So
-the lines without a fix above are what it printed, and the ones with a fix
-are what the tests make from sentences written for the purpose.
+7 with ROM firmware 1.00 on its own USB port: first indoors, where it had no
+fix, then with some view of the sky, where it came and went between no fix, a
+2D fix from three satellites and a 3D fix from four. What `watch` made of
+each of those seconds was compared with the position, time, speed and
+satellite counts worked out separately from the same second's sentences, and
+agreed. `info` gave the same position from the receiver's own binary message,
+and `sats` marked as used the satellites the sentences named.
+
+The `info` shown above is what it printed indoors. The `watch` lines with a
+fix are made from sentences written for the purpose, which keeps a real
+position out of this file.
 
 Of the commands that change the receiver, `rate`, `model` and `nmea` were run
 against it too. Each change was read back and seen in what the receiver then

@@ -7,7 +7,8 @@ a stand-in port that answers UBX frames with the payloads a real u-blox 7
 gave when this was written, copied here byte for byte, so the tests say what
 the tool makes of a receiver's answers and what it sends to change a setting.
 The sentences without a fix are that receiver's too, taken indoors. The ones
-with a fix are made up, since it had none to give.
+with a fix are made up: it had none to give then, and a real position has no
+place in a repository.
 """
 
 from __future__ import annotations
