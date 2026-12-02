@@ -52,8 +52,8 @@ the ruff pin the lint job installs:
 python lock-hashes/lock_hashes.py --check .github/requirements-lint.txt
 ```
 
-The two requirements files in `WinEvents` take the same command, and all three
-were current when this was written.
+The two requirements files in `WinEvents` and the one in `ublox-gps` take the
+same command, and all four were current when this was written.
 
 ## Tests
 
