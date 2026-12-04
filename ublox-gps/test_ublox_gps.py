@@ -275,6 +275,232 @@ def run(arguments: list[str], port: FakeReceiver | None = None, ports=(USB,)):
     return code, out.getvalue(), err.getvalue()
 
 
+# The line `sky` prints as the burst's listing arrives: the fix the burst
+# carries, then what the listing held.
+SKY_LINE_OF_THE_BURST = (
+    "12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  "
+    "HDOP 0.9  8 used, 4 of 11 heard, strongest 43 dBHz"
+)
+
+
+def sky_of_the_burst() -> list[str]:
+    """What `sky` prints for the eleven satellites the burst lists.
+
+    Four are heard: one high in the north west, one each at middle height in
+    the north east and south west, and one low in the north west. A second in
+    the south west at middle height is not, and neither are six low ones.
+    """
+
+    def row(label: str, *cells) -> str:
+        return f"{label:<10}" + "".join(f"{cell:>5}" for cell in cells)
+
+    names = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+    return [
+        "Signal when heard, in dBHz, by direction and elevation in degrees",
+        row("", *names),
+        row("60 to 90", ".", ".", ".", ".", ".", ".", ".", 40),
+        row("30 to 60", ".", 42, ".", ".", ".", 39, ".", "."),
+        row(" 0 to 30", "-", ".", "-", ".", "-", "-", "-", 43),
+        "",
+        "Share of looks heard, in percent",
+        row("", *names),
+        row("60 to 90", ".", ".", ".", ".", ".", ".", ".", 100),
+        row("30 to 60", ".", 100, ".", ".", ".", 50, ".", "."),
+        row(" 0 to 30", "-", ".", "-", ".", "-", "-", "-", 100),
+        "",
+        *ublox_gps.PICTURE_NOTE,
+        "",
+        *picture("Northern sky, signal when heard, in dBHz", NORTH_AXIS, NORTH_OF_THE_BURST),
+        "",
+        *picture("Southern sky, signal when heard, in dBHz", SOUTH_AXIS, SOUTH_OF_THE_BURST),
+        "",
+        *picture(
+            "Northern sky, share of looks heard, in percent",
+            NORTH_AXIS,
+            {place: mark if mark == "-" else 100 for place, mark in NORTH_OF_THE_BURST.items()},
+        ),
+        "",
+        *picture(
+            "Southern sky, share of looks heard, in percent",
+            SOUTH_AXIS,
+            {place: mark if mark == "-" else 100 for place, mark in SOUTH_OF_THE_BURST.items()},
+        ),
+        "",
+        "A dot is sky no satellite was listed in.",
+        "A dash is sky where one was listed and never heard.",
+    ]
+
+
+# The line under each picture: a compass point under the left edge of every
+# third column, ten characters in to clear the row labels, written out here
+# so that the test holds the layout and does not just repeat the arithmetic.
+NORTH_AXIS = " " * 10 + "W" + " " * 10 + "NW" + " " * 11 + "N" + " " * 10 + "NE" + " " * 11 + "E"
+SOUTH_AXIS = " " * 10 + "E" + " " * 10 + "SE" + " " * 11 + "S" + " " * 10 + "SW" + " " * 11 + "W"
+
+# Where the burst's satellites fall in the pictures, as the bottom of the row
+# in degrees and the column counted from the left, and what shows there: the
+# signal of one heard, or a dash for one not. The columns are 15 degrees, so
+# in the northern picture column 0 begins at west, 270, and column 6 at north,
+# and in the southern one column 0 begins at east, 90, and column 6 at south.
+NORTH_OF_THE_BURST = {
+    (54, 1): 40,  # 67 up at 296
+    (36, 10): 42,  # 42 up at 67
+    (0, 0): "-",  # 15 up at 270
+    (0, 1): "-",  # 6 up at 292
+    (0, 2): 43,  # 14 up at 311
+    (0, 6): "-",  # 1 up at 10
+}
+SOUTH_OF_THE_BURST = {
+    (54, 7): 39,  # 57 up at 208
+    (36, 10): "-",  # 40 up at 246
+    (18, 5): "-",  # 25 up at 170
+    (0, 1): "-",  # 3 up at 111
+    (0, 10): "-",  # 5 up at 244
+}
+
+
+def picture(title: str, axis: str, marks: dict) -> list[str]:
+    """One half of the sky as `sky` draws it, all dots but for the marks."""
+    lines = [title]
+    for low in (72, 54, 36, 18, 0):
+        cells = "".join(f"{marks.get((low, column), '.'):>4}" for column in range(12))
+        lines.append(f"{low:>2} to {low + 18}  {cells}")
+    return [*lines, axis]
+
+
+class SkyTests(unittest.TestCase):
+    def sky(self, *bodies: str) -> ublox_gps.Sky:
+        sky = ublox_gps.Sky()
+        for body in bodies:
+            sky.feed(sentence(body).decode().strip())
+        return sky
+
+    def test_the_burst(self):
+        sky = ublox_gps.Sky()
+        for line in burst():
+            sky.feed(line.decode().strip())
+        self.assertEqual((sky.listings, sky.looks, len(sky.satellites)), (3, 11, 11))
+        # Middle height in the south west: two looks, one heard, at 39.
+        self.assertEqual(sky.cells[(1, 5)], [2, 1, 39])
+        self.assertEqual(sky.report(), sky_of_the_burst())
+
+    def test_a_listing_is_reported_when_its_last_sentence_arrives(self):
+        sky = ublox_gps.Sky()
+        told = [sky.feed(line.decode().strip()) for line in burst()]
+        # Only the third of the three GSV sentences, the seventh of the burst.
+        self.assertEqual([index for index, said in enumerate(told) if said], [6])
+        self.assertEqual(told[6], (11, 4, 43))
+
+    def test_a_listing_joined_part_way_through_is_not_reported(self):
+        sky = ublox_gps.Sky()
+        told = [sky.feed(line.decode().strip()) for line in burst()[5:] + burst()]
+        self.assertEqual([said for said in told if said], [(11, 4, 43)])
+        # Its satellites were still looked at.
+        self.assertEqual(sky.looks, 7 + 11)
+
+    def test_a_listing_with_nothing_heard_or_nothing_placed(self):
+        sky = self.sky()
+        unheard = sky.feed(sentence("GPGSV,1,1,02,05,10,090,,07,20,180,").decode().strip())
+        self.assertEqual(unheard, (2, 0, 0))
+        unplaced = sky.feed(sentence("GPGSV,1,1,01,04,,,28").decode().strip())
+        self.assertEqual(unplaced, (0, 0, 0))
+
+    def test_the_line_for_a_listing_says_what_came_with_it(self):
+        line = ublox_gps._listing
+        nothing = ublox_gps.Fix()
+        self.assertEqual(line(nothing, 2, 0, 0), "no time yet  no fix  0 of 2 heard")
+        self.assertEqual(
+            line(nothing, 0, 0, 0), "no time yet  no fix  no satellite placed in the sky yet"
+        )
+        timed = ublox_gps.Fix(time="12:35:19", sats_used=0)
+        self.assertEqual(
+            line(timed, 5, 2, 21), "12:35:19 UTC  no fix  2 of 5 heard, strongest 21 dBHz"
+        )
+        # Standing still: no heading, and here no height either.
+        still = ublox_gps.Fix(
+            time="12:35:19", fix="2d", lat=-33.85, lon=151.2, speed_kmh=0.0, sats_used=3, hdop=5.5
+        )
+        self.assertEqual(
+            line(still, 6, 5, 30),
+            "12:35:19 UTC  2D fix  -33.850000, 151.200000  0.0 km/h  HDOP 5.5  "
+            "3 used, 5 of 6 heard, strongest 30 dBHz",
+        )
+
+    def test_looks_add_up_over_time(self):
+        sky = self.sky(
+            "GPGSV,1,1,01,16,45,090,30",
+            "GPGSV,1,1,01,16,45,091,20",
+            "GPGSV,1,1,01,16,46,091,",
+            "GPGSV,1,1,01,16,46,092,25",
+        )
+        self.assertEqual((sky.looks, len(sky.satellites)), (4, 1))
+        self.assertEqual(sky.cells, {(1, 2): [4, 3, 75]})
+        report = sky.report()
+        self.assertEqual(report[2].split(), ["60", "to", "90", *"." * 8])
+        self.assertEqual(report[3].split(), ["30", "to", "60", ".", ".", "25", *"." * 5])
+        self.assertEqual(report[9].split(), ["30", "to", "60", ".", ".", "75", *"." * 5])
+
+    def test_where_the_directions_and_the_bands_meet(self):
+        for azimuth, direction in ((0, 0), (22, 0), (23, 1), (337, 7), (338, 0), (360, 0)):
+            sky = self.sky(f"GPGSV,1,1,01,01,10,{azimuth:03d},30")
+            self.assertEqual(list(sky.cells), [(2, direction)], azimuth)
+        for elevation, band in ((0, 2), (29, 2), (30, 1), (59, 1), (60, 0), (90, 0)):
+            sky = self.sky(f"GPGSV,1,1,01,01,{elevation:02d},180,30")
+            self.assertEqual(list(sky.cells), [(band, 4)], elevation)
+
+    def test_where_the_pictures_rows_and_halves_meet(self):
+        # Rows are 18 degrees and straight up belongs to the top one.
+        for elevation, row in ((0, 0), (17, 0), (18, 1), (71, 3), (72, 4), (90, 4)):
+            sky = self.sky(f"GPGSV,1,1,01,01,{elevation:02d},000,30")
+            self.assertEqual(list(sky.fine), [(row, 0)], elevation)
+        # Due west and due east each begin a picture: west the northern one,
+        # east the southern, so the degree before each ends the other.
+        for azimuth, name, across in (
+            (270, "Northern", 0),
+            (359, "Northern", 5),
+            (0, "Northern", 6),
+            (89, "Northern", 11),
+            (90, "Southern", 0),
+            (180, "Southern", 6),
+            (269, "Southern", 11),
+        ):
+            report = self.sky(f"GPGSV,1,1,01,01,10,{azimuth:03d},30").report()
+            title = f"{name} sky, signal when heard, in dBHz"
+            bottom = report[report.index(title) + 5]
+            marks = bottom.split()[3:]
+            self.assertEqual(marks, ["."] * across + ["30"] + ["."] * (11 - across), azimuth)
+            # And it is in that picture only.
+            other = "Southern" if name == "Northern" else "Northern"
+            elsewhere = report[report.index(f"{other} sky, signal when heard, in dBHz") + 5]
+            self.assertEqual(elsewhere.split()[3:], ["."] * 12, azimuth)
+
+    def test_a_satellite_overhead_marks_one_column_of_the_top_row(self):
+        sky = self.sky("GPGSV,1,1,01,01,88,100,30", "GPGSV,1,1,01,01,89,250,")
+        report = sky.report()
+        top = report[report.index("Southern sky, share of looks heard, in percent") + 1]
+        self.assertEqual(top.split()[3:], ["100", *"." * 9, "-", "."])
+
+    def test_a_satellite_with_no_place_is_not_a_look(self):
+        sky = self.sky("GPGSV,1,1,03,05,,,20,07,91,010,30,09,45,,30")
+        self.assertEqual((sky.listings, sky.looks, sky.cells), (1, 0, {}))
+
+    def test_the_extra_field_of_newer_receivers_and_other_systems(self):
+        sky = self.sky("GPGSV,1,1,01,02,45,090,33,1", "GAGSV,1,1,01,02,45,090,,7")
+        self.assertEqual((sky.looks, len(sky.satellites)), (2, 2))
+        self.assertEqual(sky.cells, {(1, 2): [2, 1, 33]})
+
+    def test_other_sentences_are_not_listings(self):
+        sky = ublox_gps.Sky()
+        for line in NO_FIX.decode().split():
+            sky.feed(line)
+        sky.feed(sentence("PUBX,00").decode().strip())
+        self.assertEqual((sky.listings, sky.looks), (0, 0))
+
+    def test_durations_read_as_a_person_would_say_them(self):
+        spoken = [ublox_gps._duration(seconds) for seconds in (90, 600, 5400, 43200)]
+        self.assertEqual(spoken, ["90 seconds", "10 minutes", "90 minutes", "12.0 hours"])
+
+
 class FramingTests(unittest.TestCase):
     def test_ubx_frames_match_the_ones_u_center_sends(self):
         self.assertEqual(ubx_frame(0x0A, 0x04), bytes.fromhex("B5 62 0A 04 00 00 0E 34"))
@@ -369,6 +595,24 @@ class EpochTests(unittest.TestCase):
             "2026-12-02 12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  "
             "0.5 km/h  8 satellites used, 11 in view  HDOP 0.9",
         )
+
+    def test_the_second_arriving_can_be_read_before_it_ends(self):
+        epochs = Epochs()
+        for line in burst()[:7]:
+            epochs.feed(line.decode().strip())
+        early = epochs.so_far()
+        self.assertEqual((early.fix, early.time, early.sats_used), ("3d", "12:35:19", 8))
+        self.assertEqual(early.sats_in_view, 11)
+        # Reading it disturbs nothing: the second still ends as it would have.
+        early.lat = 0.0
+        for line in burst()[7:] + burst("123520.00"):
+            done = epochs.feed(line.decode().strip())
+            if done is not None:
+                self.assertAlmostEqual(done.lat, 48.1173)
+                self.assertEqual(done.utc, "2026-12-02T12:35:19Z")
+                break
+        else:
+            self.fail("the second never ended")
 
     def test_south_and_west_are_negative(self):
         data = sentence("GPGGA,010203.00,3351.00000,S,07040.00000,W,1,05,1.20,20.0,M,,M,,")
@@ -903,6 +1147,91 @@ class CommandTests(unittest.TestCase):
         code, out, err = run(["watch"], port)
         self.assertEqual((code, out, err), (0, "", ""))
         self.assertTrue(port.closed)
+
+    def test_sky_listens_for_a_while_and_shows_the_tables(self):
+        stream = b"".join(burst()) * 2
+        code, out, _ = run(["sky", "--minutes", "0.001"], FakeReceiver(stream=stream))
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(
+            lines[0], "Listening for 0 seconds, or until Ctrl+C, then showing the sky."
+        )
+        # A line for each listing as it arrives, then the tables.
+        self.assertEqual(lines[1:3], [SKY_LINE_OF_THE_BURST] * 2)
+        self.assertRegex(lines[3], r"^Listened for \d+ seconds: 22 looks at 11 satellites\.$")
+        self.assertEqual(lines[4], "")
+        self.assertEqual(lines[5:], sky_of_the_burst())
+
+    def test_sky_lines_follow_the_fix_from_second_to_second(self):
+        stream = NO_FIX + b"".join(burst("123519.00") + burst("123520.00"))
+        port = FakeReceiver(stream=stream, hang_up=True)
+        lines = run(["sky"], port)[1].splitlines()
+        self.assertEqual(lines[1], SKY_LINE_OF_THE_BURST)
+        self.assertEqual(lines[2], SKY_LINE_OF_THE_BURST.replace("12:35:19", "12:35:20"))
+
+    def test_sky_lines_use_the_second_before_when_the_listing_comes_first(self):
+        # Not the order a u-blox receiver sends in: the listing leads each
+        # second, before anything that second has said about the fix.
+        def second(clock: str) -> list[bytes]:
+            sentences = burst(clock)
+            return sentences[4:7] + sentences[:4] + sentences[7:]
+
+        stream = b"".join(second("123519.00") + second("123520.00") + second("123521.00"))
+        lines = run(["sky"], FakeReceiver(stream=stream, hang_up=True))[1].splitlines()
+        self.assertEqual(
+            lines[1], "no time yet  no fix  4 of 11 heard, strongest 43 dBHz"
+        )
+        self.assertEqual(lines[2], SKY_LINE_OF_THE_BURST)
+        self.assertEqual(lines[3], SKY_LINE_OF_THE_BURST.replace("12:35:19", "12:35:20"))
+
+    def test_sky_lines_need_only_the_listing(self):
+        only = sentence("GPGSV,1,1,02,05,10,090,31,07,20,180,")
+        lines = run(["sky"], FakeReceiver(stream=only * 2, hang_up=True))[1].splitlines()
+        self.assertEqual(lines[1:3], ["no time yet  no fix  1 of 2 heard, strongest 31 dBHz"] * 2)
+
+    def test_sky_silent_prints_only_the_first_line_and_the_tables(self):
+        stream = b"".join(burst()) * 2
+        arguments = ["sky", "--silent", "--minutes", "0.001"]
+        code, out, _ = run(arguments, FakeReceiver(stream=stream))
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("Listening for 0 seconds"))
+        self.assertIn("22 looks at 11 satellites", lines[1])
+        self.assertEqual(lines[2], "")
+        self.assertEqual(lines[3:], sky_of_the_burst())
+
+    def test_sky_shows_what_it_has_on_ctrl_c(self):
+        port = FakeReceiver()
+        port.read = mock.Mock(side_effect=[b"".join(burst()), KeyboardInterrupt])
+        code, out, err = run(["sky"], port)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Listening until Ctrl+C, then showing the sky.")
+        self.assertEqual(lines[1], SKY_LINE_OF_THE_BURST)
+        self.assertIn("11 looks at 11 satellites", lines[2])
+        self.assertEqual(lines[4:], sky_of_the_burst())
+
+    def test_sky_shows_what_it_has_when_the_port_is_lost(self):
+        port = FakeReceiver(stream=b"".join(burst()), hang_up=True)
+        code, out, err = run(["sky"], port)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[4:], sky_of_the_burst())
+        self.assertIn("lost the port", err)
+
+    def test_sky_needs_the_sentences_that_list_satellites(self):
+        code, out, err = run(["sky", "--minutes", "0.001"], FakeReceiver(stream=NO_FIX * 2))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn("no GSV sentences arrived", err)
+
+    def test_sky_needs_satellites_with_a_place(self):
+        stream = sentence("GPGSV,1,1,01,04,,,28")
+        code, out, err = run(["sky", "--minutes", "0.001"], FakeReceiver(stream=stream))
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            out.splitlines()[1:], ["no time yet  no fix  no satellite placed in the sky yet"]
+        )
+        self.assertIn("no satellite with a place in the sky", err)
 
     def test_a_command_is_required(self):
         with self.assertRaises(SystemExit) as raised:

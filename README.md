@@ -69,8 +69,8 @@ a repository of its own goes in here.
 - [ublox-gps](ublox-gps/), a Python command line for a u-blox GPS receiver on
   a serial port, the kind sold on small boards as NEO-6M: it shows the fix,
   the time and the satellites, says which chip the board really carries and
-  how it is set up, and sets the fix rate, the movement model and the
-  sentences sent. Needs pyserial.
+  how it is set up, maps which way its view of the sky is open, and sets the
+  fix rate, the movement model and the sentences sent. Needs pyserial.
 - [WinEvents](WinEvents/), a small Tk viewer for the classic Windows event logs,
   written while learning how Windows stores them: the log list comes out of the
   registry and the message text is assembled from the source's message DLL.

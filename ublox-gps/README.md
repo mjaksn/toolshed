@@ -75,6 +75,9 @@ of text called NMEA sentences, and these read them:
   takes `--json` too.
 - `raw` prints every sentence as it arrives, exactly as sent, with a note
   beside any whose checksum is wrong. It takes `--seconds` and `--count`.
+- `sky` listens for `--minutes N`, or until Ctrl+C, and then shows how well
+  satellites were heard from each part of the sky: see below. `--silent`
+  keeps it quiet until then.
 - `ports` lists the serial ports and opens none of them.
 
 The second group ask the receiver a question in UBX, u-blox's binary protocol,
@@ -151,11 +154,147 @@ second. Sentences have to be turned off first, or the baud rate raised. This
 has no command for the baud rate; it is the CFG-PRT message, and `ubx` will
 send it.
 
+## Which way the sky is open
+
+A receiver knows where each satellite ought to be, and says how strongly it
+hears each one, so what it cannot hear outlines what is in the way. `sky`
+gathers that up. Every satellite in every list the receiver sends is one look
+at the piece of sky that satellite was in, and the sky is cut into eight
+directions by three bands of height above the horizon.
+
+While it listens it prints a line for each list as it arrives, so there is
+something to watch: the time, the fix that came with the list, where that
+puts the receiver, its height and speed, its heading when it is moving, and
+then how many satellites the fix used and how many of those the list placed
+in the sky were heard.
+
+```
+12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  8 used, 4 of 11 heard, strongest 43 dBHz
+12:35:20 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  8 used, 4 of 11 heard, strongest 43 dBHz
+```
+
+Those two lines are made from the sentences the tests use, which keeps a
+real position out of this file. A receiver with no fix yet prints
+`no time yet  no fix  0 of 5 heard` and the like.
+
+`--silent` leaves those lines out, which suits a run of hours. When it
+stops, it says how long it listened and how many looks it took, and shows
+two tables of the whole sky. These, like the lines above, are what it makes
+of the made-up satellites in the tests, eleven of them, sent twice:
+
+```
+Signal when heard, in dBHz, by direction and elevation in degrees
+              N   NE    E   SE    S   SW    W   NW
+60 to 90      .    .    .    .    .    .    .   40
+30 to 60      .   42    .    .    .   39    .    .
+ 0 to 30      -    .    -    .    -    -    -   43
+
+Share of looks heard, in percent
+              N   NE    E   SE    S   SW    W   NW
+60 to 90      .    .    .    .    .    .    .  100
+30 to 60      .  100    .    .    .   50    .    .
+ 0 to 30      -    .    -    .    -    -    -  100
+```
+
+After them the same looks are drawn again as four pictures, each measure
+once for the northern half of the sky and once for the southern:
+
+```
+The same looks drawn flat, as the sky seen facing north and facing south,
+once for each measure and cut finer: 15 degrees of direction by 18 of
+elevation. The horizon runs along the bottom and straight up is the top
+row. The top is stretched: the sky overhead is one small patch, drawn
+here as wide as the horizon, so one satellite passing overhead can mark
+several columns.
+
+Northern sky, signal when heard, in dBHz
+72 to 90     .   .   .   .   .   .   .   .   .   .   .   .
+54 to 72     .  40   .   .   .   .   .   .   .   .   .   .
+36 to 54     .   .   .   .   .   .   .   .   .   .  42   .
+18 to 36     .   .   .   .   .   .   .   .   .   .   .   .
+ 0 to 18     -   -  43   .   .   .   -   .   .   .   .   .
+          W          NW           N          NE           E
+
+Southern sky, signal when heard, in dBHz
+72 to 90     .   .   .   .   .   .   .   .   .   .   .   .
+54 to 72     .   .   .   .   .   .   .  39   .   .   .   .
+36 to 54     .   .   .   .   .   .   .   .   .   .   -   .
+18 to 36     .   .   .   .   .   -   .   .   .   .   .   .
+ 0 to 18     .   -   .   .   .   .   .   .   .   .   -   .
+          E          SE           S          SW           W
+
+Northern sky, share of looks heard, in percent
+72 to 90     .   .   .   .   .   .   .   .   .   .   .   .
+54 to 72     . 100   .   .   .   .   .   .   .   .   .   .
+36 to 54     .   .   .   .   .   .   .   .   .   . 100   .
+18 to 36     .   .   .   .   .   .   .   .   .   .   .   .
+ 0 to 18     -   - 100   .   .   .   -   .   .   .   .   .
+          W          NW           N          NE           E
+
+Southern sky, share of looks heard, in percent
+72 to 90     .   .   .   .   .   .   .   .   .   .   .   .
+54 to 72     .   .   .   .   .   .   . 100   .   .   .   .
+36 to 54     .   .   .   .   .   .   .   .   .   .   -   .
+18 to 36     .   .   .   .   .   -   .   .   .   .   .   .
+ 0 to 18     .   -   .   .   .   .   .   .   .   .   -   .
+          E          SE           S          SW           W
+
+A dot is sky no satellite was listed in.
+A dash is sky where one was listed and never heard.
+```
+
+Each picture is half of the sky laid flat, as it looks facing that way: in
+the northern one west is at the left and east at the right, and in the
+southern one east is at the left. Direction runs across in columns of 15
+degrees and elevation up in rows of 18, so a satellite low in the south east
+is at the bottom left of the southern picture. The real sky narrows to a
+point overhead and a flat picture does not, so the top row is the stretched
+one: its twelve columns are all one small patch of sky.
+
+Read as a real view, those would say the sky is open high in the north west
+and at middle height to the north east, and closed low down nearly all the
+way round: of seven satellites listed low, only one, in the north west, was
+heard. The pictures say more than the tables about the south west: of the
+two satellites there at middle height, the higher one was heard and the one
+lower down toward the west was not. Under an open sky signals of 40 to 50
+are typical, a figure from general experience of these receivers and not
+measured here, and they are lower near the horizon than overhead. So a
+strong signal low down means more than one high up, and a weak one high up
+means more than one low down.
+
+How much to make of it:
+
+- **Minutes give a sketch, a day gives a map.** In two minutes each satellite
+  has hardly moved, so each number is one or two satellites in one place. The
+  satellites cross the sky in a few hours and repeat their tracks daily, so
+  half a day or more fills the pieces in. Ctrl+C at any point shows what has
+  been gathered, and so does losing the port.
+- **The lowest band is the least telling.** It holds a satellite 3 degrees
+  up along with one at 25, and few places hear anything on the horizon
+  itself. A dash there may be no more than that.
+- **A tilted antenna looks like a wall.** These antennas hear best straight
+  out from their flat face. One lying on its side hears well that way and
+  badly overhead with nothing in the way at all.
+- **Some sky is always empty.** From the middle latitudes no GPS satellite
+  ever passes low through the sky toward the nearer pole, north in the
+  northern hemisphere. Dots there are the orbits, not an obstruction.
+- **A reflection counts as heard.** A signal that bounces in off a building
+  opposite arrives from a satellite that is in fact hidden, usually weakened.
+
+It reads the GSV sentences, which a u-blox receiver sends by default, and
+says so if none arrive. The receiver lists a satellite only once it knows
+where to expect it, which it learns from the satellites it hears, so one
+started from cold lists few at first and more over its first quarter of an
+hour.
+
 ## Which receiver it really is
 
 `info` asks the chip, and its first line is worth reading once. Boards sold as
 NEO-6M do not always carry a u-blox 6: the receiver this was written against
-was taken for one and says it is a u-blox 7.
+was taken for one and says it is a u-blox 7. It is a Goouuu Tech GT-U7, a
+module sold as compatible with the NEO-6M, whose USB port is wired to the
+chip's own USB, so it appears as u-blox's USB device with no serial adapter
+in between.
 
 ```
 Receiver on COM12
@@ -202,6 +341,14 @@ The `info` shown above is what it printed indoors. The `watch` lines with a
 fix are made from sentences written for the purpose, which keeps a real
 position out of this file.
 
+`sky` was run against it for a couple of minutes at a time, and never for
+the hours it is meant for; the tables and pictures above are made-up
+satellites, not that run, which keeps the view from a real place out of
+this file. Stopping it with Ctrl+C, and losing the port part way, were
+tried only against the stand-in in the tests. So was the line it prints for
+each list in its present form: on the real receiver that line was seen only
+before the fix was added to it, when it gave the satellite counts alone.
+
 Of the commands that change the receiver, `rate`, `model` and `nmea` were run
 against it too. Each change was read back and seen in what the receiver then
 sent, 5 and 10 fixes a second, a sentence switched on, one switched off and
@@ -219,7 +366,7 @@ has been tried on a u-blox 6, on a UART, or on Linux or macOS.
 python3 -m unittest
 ```
 
-74 tests, standard library only, in under a second. They open no port and do
+97 tests, standard library only, in about a second. They open no port and do
 not need pyserial: each runs the command line against a stand-in port that
 answers UBX frames with the payloads the real receiver gave, copied in byte
 for byte. `check.sh` runs exactly that and is what CI runs, on
