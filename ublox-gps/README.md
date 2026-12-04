@@ -77,7 +77,8 @@ of text called NMEA sentences, and these read them:
   beside any whose checksum is wrong. It takes `--seconds` and `--count`.
 - `sky` listens for `--minutes N`, or until Ctrl+C, and then shows how well
   satellites were heard from each part of the sky: see below. `--silent`
-  keeps it quiet until then.
+  keeps it quiet until then, and pressing `p` shows the same so far without
+  stopping it.
 - `ports` lists the serial ports and opens none of them.
 
 The second group ask the receiver a question in UBX, u-blox's binary protocol,
@@ -257,6 +258,15 @@ is at the bottom left of the southern picture. The real sky narrows to a
 point overhead and a flat picture does not, so the top row is the stretched
 one: its twelve columns are all one small patch of sky.
 
+Pressing `p` while it listens shows all of this as far as it has got, under
+a first line that says `so far`, and then it carries on listening. It
+counts the second still arriving once that second ends, so a `p` pressed
+part way through one leaves it out. It works with `--silent` too, which
+makes it the way to look in on a long run without ending it. The key is
+read as it is pressed, without Enter, only when stdin is a terminal and
+the command is in the foreground of it, so a run in the background or with
+its input redirected ignores the keyboard.
+
 Read as a real view, those would say the sky is open high in the north west
 and at middle height to the north east, and closed low down nearly all the
 way round: of seven satellites listed low, only one, in the north west, was
@@ -273,8 +283,9 @@ How much to make of it:
 - **Minutes give a sketch, a day gives a map.** In two minutes each satellite
   has hardly moved, so each number is one or two satellites in one place. The
   satellites cross the sky in a few hours and repeat their tracks daily, so
-  half a day or more fills the pieces in. Ctrl+C at any point shows what has
-  been gathered, and so does losing the port.
+  half a day or more fills the pieces in. `p` at any point shows what has
+  been gathered so far and carries on; Ctrl+C shows it and stops, and so does
+  losing the port.
 - **The lowest band is the least telling.** It holds a satellite 3 degrees
   up along with one at 25, and few places hear anything on the horizon
   itself. A dash there may be no more than that.
@@ -356,7 +367,10 @@ for each satellite each time the receiver reports, from whole lists only,
 and before its line carried the fix: then it counted every list as it came
 and printed a line for each with the satellite counts alone. The present
 counting and line, stopping it with Ctrl+C, and losing the port part way
-were all tried only against the stand-in in the tests.
+were all tried only against the stand-in in the tests. So was `p`, with the
+keys handed in by the tests, and reading the key itself has been tried on a
+Linux terminal the tests make for it but not by pressing it on a real one,
+nor at all on Windows.
 
 Of the commands that change the receiver, `rate`, `model` and `nmea` were run
 against it too. Each change was read back and seen in what the receiver then
@@ -375,7 +389,7 @@ has been tried on a u-blox 6, on a UART, or on Linux or macOS.
 python3 -m unittest
 ```
 
-105 tests, standard library only, in about a second. They open no port and do
+111 tests, standard library only, in about a second. They open no port and do
 not need pyserial: each runs the command line against a stand-in port that
 answers UBX frames with the payloads the real receiver gave, copied in byte
 for byte. `check.sh` runs exactly that and is what CI runs, on

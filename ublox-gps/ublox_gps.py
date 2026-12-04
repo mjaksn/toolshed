@@ -39,6 +39,7 @@ the tests included, works without it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -55,6 +56,19 @@ try:
 except ImportError:
     serial = None
     list_ports = None
+
+# What reads a key the moment it is pressed: msvcrt on Windows, termios
+# everywhere else. Each platform has only one of them.
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+try:
+    import select
+    import termios
+    import tty
+except ImportError:
+    termios = None
 
 # The USB vendor id of u-blox, which is how a receiver on its own USB port is
 # told from every other serial port. One behind a USB to UART adapter carries
@@ -1127,6 +1141,84 @@ def _listing(fix: Fix, placed: int, heard: int, strongest: int) -> str:
     return "  ".join([*parts, sky])
 
 
+def _gathered(sky: Sky, seconds: float, so_far: bool = False) -> list[str]:
+    """What `sky` shows of what it has gathered: how long it listened and how
+    many looks that brought, then the tables if there were any."""
+    when = " so far" if so_far else ""
+    looks = f"{sky.looks} looks at {len(sky.satellites)} satellites."
+    lines = [f"Listened for {_duration(seconds)}{when}: {looks}"]
+    if sky.looks:
+        lines += ["", *sky.report()]
+    return lines
+
+
+def _nothing_typed() -> str:
+    return ""
+
+
+def _console_keys() -> str:
+    """The keys pressed at a Windows console since this was last called."""
+    typed = []
+    while msvcrt.kbhit():
+        key = msvcrt.getwch()
+        if key in ("\x00", "\xe0"):
+            # An arrow or function key, which comes as two characters. The
+            # second is an ordinary letter, so it is read here and dropped.
+            msvcrt.getwch()
+        elif key == "\x03":
+            raise KeyboardInterrupt
+        else:
+            typed.append(key)
+    return "".join(typed)
+
+
+def _terminal_keys(fd: int) -> str:
+    """The keys pressed at a terminal since this was last called."""
+    typed = b""
+    while select.select([fd], [], [], 0)[0]:
+        chunk = os.read(fd, 64)
+        if not chunk:
+            break
+        typed += chunk
+    return typed.decode(errors="replace")
+
+
+@contextlib.contextmanager
+def keyboard():
+    """Read keys as they are pressed, without waiting for Enter.
+
+    Yields a function that returns whatever has been typed since it was last
+    called, and never waits. Where stdin is not a terminal, or is one this
+    may not take over, as when it runs in the background, nothing is ever
+    typed. A terminal is put back as it was on the way out.
+    """
+    stdin = sys.stdin
+    if stdin is None or not stdin.isatty():
+        yield _nothing_typed
+        return
+    if msvcrt is not None:
+        yield _console_keys
+        return
+    saved = None
+    if termios is not None:
+        fd = stdin.fileno()
+        try:
+            # Changing the settings of a terminal from the background stops
+            # the process, which would stop a long run started with &.
+            if os.tcgetpgrp(fd) == os.getpgrp():
+                saved = termios.tcgetattr(fd)
+                tty.setcbreak(fd)
+        except (OSError, termios.error):
+            saved = None
+    if saved is None:
+        yield _nothing_typed
+        return
+    try:
+        yield lambda: _terminal_keys(fd)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
 def cmd_sky(receiver: Receiver, args, out) -> int:
     sky = Sky()
     limit = None if args.minutes is None else args.minutes * 60
@@ -1149,39 +1241,41 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
         return last if now.time is None and now.fix == "none" else now
 
     items = iter(receiver.items(limit))
-    try:
-        while True:
-            try:
-                item = next(items, None)
-            except OSError as error:
-                # The port went away. What was gathered before it did is
-                # still worth showing, and after hours of listening is most
-                # of the point.
-                lost = error
-                break
-            if item is None:
-                break
-            if not isinstance(item, Nmea) or not item.valid:
-                continue
-            ended = epochs.feed(item.text)
-            if ended is not None:
-                # A u-blox receiver sends the listings after the sentences
-                # that carry the time, so a second that has ended has had
-                # all of its listings.
-                last = ended
-                show(ended, sky.end_second())
-            show(current(), sky.feed(item.text))
-    except KeyboardInterrupt:
-        stopped = True
+    with args.keys() as typed:
+        try:
+            while True:
+                try:
+                    item = next(items, None)
+                except OSError as error:
+                    # The port went away. What was gathered before it did
+                    # is still worth showing, and after hours of listening
+                    # is most of the point.
+                    lost = error
+                    break
+                if item is None:
+                    break
+                # Keys are looked for as each sentence arrives, which with a
+                # receiver sending is many times a second. The second still
+                # arriving is not in what this shows: it counts once it ends.
+                if "p" in typed():
+                    for line in _gathered(sky, time.monotonic() - started, so_far=True):
+                        print(line, file=out)
+                    print(file=out, flush=True)
+                if not isinstance(item, Nmea) or not item.valid:
+                    continue
+                ended = epochs.feed(item.text)
+                if ended is not None:
+                    # A u-blox receiver sends the listings after the
+                    # sentences that carry the time, so a second that has
+                    # ended has had all of its listings.
+                    last = ended
+                    show(ended, sky.end_second())
+                show(current(), sky.feed(item.text))
+        except KeyboardInterrupt:
+            stopped = True
     show(current(), sky.end_second())
     if sky.looks:
-        print(
-            f"Listened for {_duration(time.monotonic() - started)}: "
-            f"{sky.looks} looks at {len(sky.satellites)} satellites.",
-            file=out,
-        )
-        print(file=out)
-        for line in sky.report():
+        for line in _gathered(sky, time.monotonic() - started):
             print(line, file=out)
     if lost is not None:
         raise lost
@@ -1547,6 +1641,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print nothing while listening, only the tables at the end",
     )
+    sky.epilog = (
+        "While it listens, press p to show what it has gathered so far, as it "
+        "would at the end. It then carries on listening."
+    )
 
     add("info", cmd_info, "Show what the receiver is and how it is set up.")
     add("sats", cmd_sats, "List the satellites the receiver is tracking.")
@@ -1584,10 +1682,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None, opener=open_port, lister=serial_ports, out=None) -> int:
+def main(argv=None, opener=open_port, lister=serial_ports, out=None, keys=keyboard) -> int:
     out = sys.stdout if out is None else out
     args = build_parser().parse_args(argv)
     args.lister = lister
+    args.keys = keys
     port = None
     try:
         if args.function is cmd_ports:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import struct
 import unittest
 from types import SimpleNamespace
@@ -259,7 +260,13 @@ ADAPTER = SimpleNamespace(
 BUILT_IN = SimpleNamespace(device="COM1", description="Communications Port", vid=None, pid=None)
 
 
-def run(arguments: list[str], port: FakeReceiver | None = None, ports=(USB,)):
+@contextlib.contextmanager
+def no_keys():
+    """A keyboard nobody types on, so that no test takes the real terminal."""
+    yield lambda: ""
+
+
+def run(arguments: list[str], port: FakeReceiver | None = None, ports=(USB,), keys=no_keys):
     """Run the command line against a stand-in. Returns exit code, stdout, stderr."""
     port = FakeReceiver() if port is None else port
     opened = []
@@ -270,7 +277,9 @@ def run(arguments: list[str], port: FakeReceiver | None = None, ports=(USB,)):
 
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stderr(err):
-        code = ublox_gps.main(arguments, opener=opener, lister=lambda: list(ports), out=out)
+        code = ublox_gps.main(
+            arguments, opener=opener, lister=lambda: list(ports), out=out, keys=keys
+        )
     port.opened = opened
     return code, out.getvalue(), err.getvalue()
 
@@ -1291,6 +1300,114 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("nothing to show, as the receiver placed no satellite", err)
 
+    def test_sky_shows_what_it_has_so_far_on_p_and_carries_on(self):
+        stream = b"".join(burst("123519.00") + burst("123520.00"))
+        out = io.StringIO()
+        pressed = []
+
+        @contextlib.contextmanager
+        def keys():
+            def typed() -> str:
+                # Other keys first, then p, once the first second's line is out.
+                if SKY_LINE_OF_THE_BURST in out.getvalue() and not pressed:
+                    pressed.append(True)
+                    return "xPp"
+                return ""
+
+            yield typed
+
+        port = FakeReceiver(stream=stream)
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = ublox_gps.main(
+                ["sky", "--minutes", "0.001"],
+                opener=lambda name, baud: port,
+                lister=lambda: [USB],
+                out=out,
+                keys=keys,
+            )
+        self.assertEqual(code, 0)
+        lines = out.getvalue().splitlines()
+        report = sky_of_the_burst()
+        self.assertEqual(lines[1], SKY_LINE_OF_THE_BURST)
+        # Only the second that has ended: the next one is still arriving.
+        self.assertRegex(
+            lines[2], r"^Listened for \d+\.\d seconds so far: 11 looks at 11 satellites\.$"
+        )
+        at = 4 + len(report)
+        self.assertEqual(lines[3:at], ["", *report])
+        self.assertEqual(lines[at], "")
+        # Then it goes on listening, and ends as it would have anyway.
+        self.assertEqual(lines[at + 1], SKY_LINE_OF_THE_BURST.replace("12:35:19", "12:35:20"))
+        self.assertRegex(lines[at + 2], r"^Listened for \d+\.\d seconds: 22 looks at 11 satellites\.$")
+        self.assertEqual(lines[at + 3 :], ["", *report])
+
+    def test_sky_p_before_any_look_says_so(self):
+        port = FakeReceiver(stream=NO_FIX + b"".join(burst()), hang_up=True)
+        typed = iter(["p"])
+
+        @contextlib.contextmanager
+        def keys():
+            yield lambda: next(typed, "")
+
+        lines = run(["sky"], port, keys=keys)[1].splitlines()
+        self.assertRegex(lines[1], r"^Listened for \d+\.\d seconds so far: 0 looks at 0 satellites\.$")
+        self.assertEqual(lines[2:4], ["", SKY_LINE_OF_THE_BURST])
+
+    def test_sky_help_says_what_p_does(self):
+        help_text = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(help_text):
+            ublox_gps.build_parser().parse_args(["sky", "--help"])
+        self.assertIn("press p to show what it has gathered so far", " ".join(help_text.getvalue().split()))
+
+    def test_keyboard_reads_nothing_where_stdin_is_no_terminal(self):
+        for stdin in (io.StringIO("p"), None):
+            with mock.patch.object(ublox_gps.sys, "stdin", stdin), ublox_gps.keyboard() as typed:
+                self.assertEqual(typed(), "")
+
+    def terminal(self, group: int):
+        """A new terminal standing in for stdin, with this process in the
+        given group of it. Returns the end a person types into, and the
+        terminal's settings as they were."""
+        import termios
+
+        main, other = os.openpty()
+        terminal = os.fdopen(other, "r")
+        self.addCleanup(terminal.close)
+        self.addCleanup(os.close, main)
+        for patch in (
+            mock.patch.object(ublox_gps.sys, "stdin", terminal),
+            mock.patch.object(ublox_gps.os, "tcgetpgrp", return_value=group),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return main, termios.tcgetattr(other)
+
+    @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
+    def test_keyboard_reads_keys_at_a_terminal_and_puts_it_back(self):
+        import termios
+
+        main, before = self.terminal(os.getpgrp())
+        fd = ublox_gps.sys.stdin.fileno()
+        with ublox_gps.keyboard() as typed:
+            self.assertEqual(typed(), "")
+            # Taken as pressed, without waiting for Enter.
+            os.write(main, b"p")
+            self.assertEqual(typed(), "p")
+            self.assertEqual(typed(), "")
+            self.assertFalse(termios.tcgetattr(fd)[3] & termios.ICANON)
+        self.assertEqual(termios.tcgetattr(fd), before)
+
+    @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
+    def test_keyboard_leaves_a_terminal_alone_from_the_background(self):
+        import termios
+
+        main, before = self.terminal(os.getpgrp() + 1)
+        fd = ublox_gps.sys.stdin.fileno()
+        with ublox_gps.keyboard() as typed:
+            os.write(main, b"p")
+            self.assertEqual(typed(), "")
+            self.assertEqual(termios.tcgetattr(fd), before)
+
     def test_sky_minutes_must_be_a_real_length_of_time(self):
         for minutes in ("nan", "inf", "0", "-1"):
             with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
@@ -1307,7 +1424,9 @@ class CommandTests(unittest.TestCase):
         port = FakeReceiver(stream=b"".join(burst()) * 3)
         closed, err = Closed(), io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = ublox_gps.main(["sky"], opener=lambda name, baud: port, lister=lambda: [USB], out=closed)
+            code = ublox_gps.main(
+                ["sky"], opener=lambda name, baud: port, lister=lambda: [USB], out=closed, keys=no_keys
+            )
         self.assertEqual((code, err.getvalue()), (1, ""))
         self.assertTrue(port.closed)
         self.assertEqual(closed.getvalue(), "Listening until Ctrl+C, then showing the sky.\n")
