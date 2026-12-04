@@ -1359,9 +1359,21 @@ class CommandTests(unittest.TestCase):
             ublox_gps.build_parser().parse_args(["sky", "--help"])
         self.assertIn("press p to show what it has gathered so far", " ".join(help_text.getvalue().split()))
 
-    def test_keyboard_reads_nothing_where_stdin_is_no_terminal(self):
-        for stdin in (io.StringIO("p"), None):
-            with mock.patch.object(ublox_gps.sys, "stdin", stdin), ublox_gps.keyboard() as typed:
+    def test_keyboard_reads_nothing_unless_stdin_and_stdout_are_terminals(self):
+        terminal = SimpleNamespace(isatty=lambda: True)
+        # Not a terminal at all, none, and output going to a pager or a file,
+        # where the keys are for the pager.
+        for stdin, stdout in (
+            (io.StringIO("p"), terminal),
+            (None, terminal),
+            (terminal, io.StringIO()),
+            (terminal, None),
+        ):
+            with (
+                mock.patch.object(ublox_gps.sys, "stdin", stdin),
+                mock.patch.object(ublox_gps.sys, "stdout", stdout),
+                ublox_gps.keyboard() as typed,
+            ):
                 self.assertEqual(typed(), "")
 
     def console(self, *pressed: str):
@@ -1378,8 +1390,8 @@ class CommandTests(unittest.TestCase):
         return waiting
 
     def test_console_keys_drop_arrow_and_function_keys(self):
-        # Down arrow is "\xe0P", and F1 is "\x00;".
-        self.console("x", "\xe0", "P", "\x00", ";", "p")
+        # Down arrow is "\xe0P", Ctrl+Left "\xe0s", F12 "\xe0\x86" and F1 "\x00;".
+        self.console("x", "\xe0", "P", "\xe0", "s", "\xe0", "\x86", "\x00", ";", "p")
         self.assertEqual(ublox_gps._console_keys(), "xp")
 
     def test_console_keys_take_a_grave_a_alone_without_waiting(self):
@@ -1389,25 +1401,33 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(ublox_gps._console_keys(), "\xe0")
         self.assertEqual(waiting, [])
 
+    def test_console_keys_keep_a_key_typed_just_after_a_grave_a(self):
+        self.console("\xe0", "p")
+        self.assertEqual(ublox_gps._console_keys(), "\xe0p")
+        self.console("\xe0", "\x03")
+        with self.assertRaises(KeyboardInterrupt):
+            ublox_gps._console_keys()
+
     def test_console_keys_stop_on_ctrl_c(self):
         self.console("\x03")
         with self.assertRaises(KeyboardInterrupt):
             ublox_gps._console_keys()
 
-    def terminal(self):
-        """A new terminal standing in for stdin, with this process in the
-        foreground of it until the test says otherwise. Returns the end a
-        person types into, the terminal's settings as they were, and the
-        stand-in for tcgetpgrp, whose answer moves the process."""
+    def terminal(self, foreground: bool = True):
+        """A new terminal standing in for stdin and stdout, with this
+        process in the foreground of it or not. Returns the end a person
+        types into, the terminal's settings as they were, and the stand-in
+        for tcgetpgrp, whose answer moves the process."""
         import termios
 
         main, other = os.openpty()
         terminal = os.fdopen(other, "r")
         self.addCleanup(terminal.close)
         self.addCleanup(os.close, main)
-        group = mock.Mock(return_value=os.getpgrp())
+        group = mock.Mock(return_value=os.getpgrp() + (0 if foreground else 1))
         for patch in (
             mock.patch.object(ublox_gps.sys, "stdin", terminal),
+            mock.patch.object(ublox_gps.sys, "stdout", terminal),
             mock.patch.object(ublox_gps.os, "tcgetpgrp", group),
         ):
             patch.start()
@@ -1423,6 +1443,12 @@ class CommandTests(unittest.TestCase):
         os.write(main, keys)
         select.select([fd], [], [], 5)
 
+    @staticmethod
+    def cbreak(fd: int) -> bool:
+        import termios
+
+        return not termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO)
+
     @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
     def test_keyboard_reads_keys_at_a_terminal_and_puts_it_back(self):
         import termios
@@ -1435,20 +1461,44 @@ class CommandTests(unittest.TestCase):
             self.type_into(main, fd, b"p")
             self.assertEqual(typed(), "p")
             self.assertEqual(typed(), "")
-            self.assertFalse(termios.tcgetattr(fd)[3] & termios.ICANON)
+            self.assertTrue(self.cbreak(fd))
         self.assertEqual(termios.tcgetattr(fd), before)
 
     @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
-    def test_keyboard_leaves_a_terminal_alone_from_the_background(self):
+    def test_keyboard_started_in_the_background_takes_the_terminal_on_fg(self):
+        # As with & and then fg.
         import termios
 
-        main, before, group = self.terminal()
-        group.return_value = os.getpgrp() + 1
+        main, before, group = self.terminal(foreground=False)
         fd = ublox_gps.sys.stdin.fileno()
         with ublox_gps.keyboard() as typed:
-            self.type_into(main, fd, b"p")
+            # Not waited for: a line at a time, as the terminal still is, it
+            # cannot be read until Enter.
+            os.write(main, b"x")
             self.assertEqual(typed(), "")
             self.assertEqual(termios.tcgetattr(fd), before)
+            group.return_value = os.getpgrp()
+            typed()
+            self.assertTrue(self.cbreak(fd))
+            self.type_into(main, fd, b"p")
+            self.assertEqual(typed(), "p")
+        self.assertEqual(termios.tcgetattr(fd), before)
+
+    @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
+    def test_keyboard_takes_the_terminal_again_after_a_stop(self):
+        # A shell puts its own settings back when a job is stopped with
+        # Ctrl+Z, and leaves them when the job is brought back with fg.
+        import termios
+
+        main, before, _ = self.terminal()
+        fd = ublox_gps.sys.stdin.fileno()
+        with ublox_gps.keyboard() as typed:
+            termios.tcsetattr(fd, termios.TCSANOW, before)
+            typed()
+            self.assertTrue(self.cbreak(fd))
+            self.type_into(main, fd, b"p")
+            self.assertEqual(typed(), "p")
+        self.assertEqual(termios.tcgetattr(fd), before)
 
     @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
     def test_keyboard_stops_touching_a_terminal_once_moved_to_the_background(self):
@@ -1470,6 +1520,27 @@ class CommandTests(unittest.TestCase):
         tcsetattr.assert_not_called()
         # The shell would put its own settings back. Here, nobody has.
         termios.tcsetattr(fd, termios.TCSADRAIN, before)
+
+    @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
+    def test_keyboard_lets_a_background_job_stop_on_setting_the_terminal(self):
+        # Holding back the signal that would stop it would let a job moved to
+        # the background at the last moment put its settings over the shell's.
+        import signal
+
+        self.terminal()
+        held = []
+        real = signal.pthread_sigmask
+
+        def watch(how, signals):
+            if how == signal.SIG_BLOCK:
+                held.extend(signals)
+            return real(how, signals)
+
+        watched = mock.patch.object(ublox_gps.signal, "pthread_sigmask", watch)
+        with watched, ublox_gps.keyboard() as typed:
+            typed()
+        self.assertIn(signal.SIGTTIN, held)
+        self.assertNotIn(signal.SIGTTOU, held)
 
     @unittest.skipUnless(ublox_gps.termios is not None and hasattr(os, "openpty"), "needs a terminal")
     def test_keyboard_gives_up_on_a_broken_terminal_without_failing(self):

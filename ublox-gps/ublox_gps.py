@@ -1157,30 +1157,52 @@ def _nothing_typed() -> str:
     return ""
 
 
+# The second of the two characters a Windows console gives for an arrow or
+# function key that comes after "\xe0": the arrows and the keys around them,
+# and F11 and F12, alone and with Shift, Ctrl or Alt. "\xe0" followed by
+# anything else is a real character, an a with a grave accent, which a French
+# keyboard has a key for, and then a key of its own.
+EXTENDED_KEYS = frozenset(
+    "HPKMGOIQRS"
+    "\x85\x86\x87\x88\x89\x8a\x8b\x8c"
+    "stuvw\x84\x8d\x91\x92\x93"
+    "\x97\x98\x99\x9b\x9d\x9f\xa0\xa1\xa2\xa3"
+)
+
+
 def _console_keys() -> str:
     """The keys pressed at a Windows console since this was last called."""
     typed = []
     while msvcrt.kbhit():
         key = msvcrt.getwch()
-        if key in ("\x00", "\xe0") and msvcrt.kbhit():
-            # An arrow or function key, which comes as two characters, both
-            # waiting at once. The second is an ordinary letter, so it is
-            # read here and dropped.
-            msvcrt.getwch()
-        elif key == "\x03":
-            raise KeyboardInterrupt
-        elif key != "\x00":
-            # Alone, "\xe0" is a real character, an a with a grave
-            # accent, which a French keyboard has a key for.
+        if key == "\x00":
+            # A function key, which comes as two characters, both waiting at
+            # once. The second is an ordinary character, so it is dropped.
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+            continue
+        if key == "\xe0" and msvcrt.kbhit():
+            after = msvcrt.getwch()
+            if after in EXTENDED_KEYS:
+                continue
             typed.append(key)
+            key = after
+        if key == "\x03":
+            raise KeyboardInterrupt
+        typed.append(key)
     return "".join(typed)
 
 
 @contextlib.contextmanager
-def _as_a_background_job_may():
-    """Hold back the signals that stop a background job touching its
-    terminal, so that if this is one, the touch fails instead."""
-    held = {signal.SIGTTIN, signal.SIGTTOU}
+def _reads_fail_in_background():
+    """Hold back the signal that stops a background job reading its
+    terminal, so that if this is one, the read fails instead.
+
+    Only reads: with the signal for writing held back, changing the
+    terminal's settings from the background would succeed, over the
+    shell's own.
+    """
+    held = {signal.SIGTTIN}
     signal.pthread_sigmask(signal.SIG_BLOCK, held)
     try:
         yield
@@ -1189,18 +1211,21 @@ def _as_a_background_job_may():
 
 
 class _Terminal:
-    """A terminal taken over to read keys as they are pressed.
+    """A terminal, read for keys as they are pressed while this has it.
 
-    It can be moved to the background part way through, with Ctrl+Z and
-    then bg, where reading it or changing its settings would stop the whole
-    process until it was brought back. Then nothing is typed until it is,
-    and it is not put back on the way out: the shell has the terminal by
-    then, and puts back its own settings.
+    A run may start in the background, with &, or be moved there part way
+    through, with Ctrl+Z and then bg, and reading the terminal or changing
+    its settings from there would stop the whole process until it was
+    brought back. So it is left alone whenever this is not in the
+    foreground, and taken over each time this finds itself there: the first
+    time, and again after a stop, because a shell puts back its own settings
+    when a job stops and does not put the job's back when it resumes.
     """
 
-    def __init__(self, fd: int, saved: list) -> None:
+    def __init__(self, fd: int) -> None:
         self.fd = fd
-        self.saved = saved
+        # The settings as they were before this first took the terminal.
+        self.saved: list | None = None
         self.broken = False
 
     def foreground(self) -> bool:
@@ -1215,13 +1240,18 @@ class _Terminal:
             return ""
         typed = b""
         try:
-            with _as_a_background_job_may():
+            now = termios.tcgetattr(self.fd)
+            if self.saved is None:
+                self.saved = now
+            if now[3] & (termios.ICANON | termios.ECHO):
+                tty.setcbreak(self.fd, termios.TCSANOW)
+            with _reads_fail_in_background():
                 while select.select([self.fd], [], [], 0)[0]:
                     chunk = os.read(self.fd, 64)
                     if not chunk:
                         break
                     typed += chunk
-        except OSError:
+        except (OSError, termios.error):
             # A terminal gone wrong costs the keys and nothing else: what
             # has been gathered from the port is still worth showing. Moved
             # to the background in the moment since the check is no fault.
@@ -1230,11 +1260,10 @@ class _Terminal:
         return typed.decode(errors="replace")
 
     def put_back(self) -> None:
-        if not self.foreground():
+        if self.saved is None or not self.foreground():
             return
         try:
-            with _as_a_background_job_may():
-                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
         except (OSError, termios.error):
             pass
 
@@ -1244,32 +1273,25 @@ def keyboard():
     """Read keys as they are pressed, without waiting for Enter.
 
     Yields a function that returns whatever has been typed since it was last
-    called, and never waits. Where stdin is not a terminal, or is one this
-    may not take over, as when it runs in the background, nothing is ever
-    typed. A terminal is put back as it was on the way out.
+    called, and never waits. Nothing is ever typed unless stdin and stdout
+    are both a terminal: with the output going to a pager, the keys are the
+    pager's. A terminal is put back as it was on the way out.
     """
-    stdin = sys.stdin
-    if stdin is None or not stdin.isatty():
+    stdin, stdout = sys.stdin, sys.stdout
+    if stdin is None or stdout is None or not (stdin.isatty() and stdout.isatty()):
         yield _nothing_typed
         return
     if msvcrt is not None:
         yield _console_keys
         return
-    terminal = None
-    if termios is not None:
-        fd = stdin.fileno()
-        try:
-            # Changing the settings of a terminal from the background stops
-            # the process, which would stop a long run started with &.
-            if os.tcgetpgrp(fd) == os.getpgrp():
-                terminal = _Terminal(fd, termios.tcgetattr(fd))
-                tty.setcbreak(fd)
-        except (OSError, termios.error):
-            terminal = None
-    if terminal is None:
+    if termios is None:
         yield _nothing_typed
         return
+    terminal = _Terminal(stdin.fileno())
     try:
+        # Takes the terminal now, if this is in the foreground, and drops
+        # anything typed before the run began, which was not meant for it.
+        terminal.keys()
         yield terminal.keys
     finally:
         terminal.put_back()

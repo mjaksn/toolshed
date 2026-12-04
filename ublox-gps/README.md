@@ -265,14 +265,19 @@ part way through one leaves it out. It works with `--silent` too, which
 makes it the way to look in on a long run without ending it. The key is
 looked for as each sentence arrives, so a receiver that has stopped
 sending leaves it waiting until the next one does. It is read as it is
-pressed, without Enter, and only a lower case `p` counts. On Linux and
-macOS every other key typed while it listens is thrown away unseen, so
-nothing typed ahead reaches the shell when it ends. A run started in the
-background, or moved there with Ctrl+Z and `bg`, ignores the keyboard
-until it is brought back, and so on Linux and macOS does one with its input
-redirected. On Windows, a run with its input redirected from a file or a
-pipe ignores it too, but one redirected from `NUL` still reads the keys
-typed in its console window.
+pressed, without Enter, and only a lower case `p` counts. Every other key
+it reads is thrown away unseen; one typed after it last looked, as when
+the receiver has gone quiet or the run is ending, is left for the shell.
+
+It reads the keyboard only when both its input and its output are the
+terminal. With the output going to a pager, as with `| less`, the keys are
+the pager's, and with it going to a file or through `tee` there is nobody
+watching it, so in each of those, and with the input redirected, `p` does
+nothing. On Linux and macOS a run in the background, whether started with
+`&` or moved there with Ctrl+Z and `bg`, leaves the keyboard alone, and
+takes it again when brought back with `fg`. Windows gives no way to tell
+such a run apart, so one started with `start /b` takes keys typed in the
+console it shares, and so does one with its input redirected from `NUL`.
 
 Read as a real view, those would say the sky is open high in the north west
 and at middle height to the north east, and closed low down nearly all the
@@ -397,7 +402,7 @@ has been tried on a u-blox 6, on a UART, or on Linux or macOS.
 python3 -m unittest
 ```
 
-116 tests, standard library only, in about a second. They open no port and do
+119 tests, standard library only, in about a second. They open no port and do
 not need pyserial: each runs the command line against a stand-in port that
 answers UBX frames with the payloads the real receiver gave, copied in byte
 for byte. `check.sh` runs exactly that and is what CI runs, on
