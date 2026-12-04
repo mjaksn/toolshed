@@ -158,19 +158,22 @@ send it.
 
 A receiver knows where each satellite ought to be, and says how strongly it
 hears each one, so what it cannot hear outlines what is in the way. `sky`
-gathers that up. Every satellite in every list the receiver sends is one look
+gathers that up. Each second, every satellite the receiver lists is one look
 at the piece of sky that satellite was in, and the sky is cut into eight
-directions by three bands of height above the horizon.
+directions by three bands of height above the horizon. A satellite listed
+once for each of two signals, as newer receivers do, is still one look, and
+heard if either signal was. A list that arrives with a sentence missing is
+left out rather than taken for a whole one.
 
-While it listens it prints a line for each list as it arrives, so there is
-something to watch: the time, the fix that came with the list, where that
-puts the receiver, its height and speed, its heading when it is moving, and
-then how many satellites the fix used and how many of those the list placed
-in the sky were heard.
+While it listens it prints a line each second, so there is something to
+watch: the time, the fix, where that puts the receiver, its height and
+speed, its heading when it is moving, how many satellites the fix used, and
+then, over every satellite system the receiver lists, how many satellites it
+placed in the sky, how many of those it heard, and the strongest signal.
 
 ```
-12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  8 used, 4 of 11 heard, strongest 43 dBHz
-12:35:20 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  8 used, 4 of 11 heard, strongest 43 dBHz
+12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  4 used, 4 of 11 heard, strongest 43 dBHz
+12:35:20 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  4 used, 4 of 11 heard, strongest 43 dBHz
 ```
 
 Those two lines are made from the sentences the tests use, which keeps a
@@ -345,9 +348,10 @@ position out of this file.
 the hours it is meant for; the tables and pictures above are made-up
 satellites, not that run, which keeps the view from a real place out of
 this file. Stopping it with Ctrl+C, and losing the port part way, were
-tried only against the stand-in in the tests. So was the line it prints for
-each list in its present form: on the real receiver that line was seen only
-before the fix was added to it, when it gave the satellite counts alone.
+tried only against the stand-in in the tests. So was the line it prints each
+second in its present form: on the real receiver that line was seen only
+before the fix was added to it, when it came once for each list and gave the
+satellite counts alone.
 
 Of the commands that change the receiver, `rate`, `model` and `nmea` were run
 against it too. Each change was read back and seen in what the receiver then
@@ -366,7 +370,7 @@ has been tried on a u-blox 6, on a UART, or on Linux or macOS.
 python3 -m unittest
 ```
 
-97 tests, standard library only, in about a second. They open no port and do
+102 tests, standard library only, in about a second. They open no port and do
 not need pyserial: each runs the command line against a stand-in port that
 answers UBX frames with the payloads the real receiver gave, copied in byte
 for byte. `check.sh` runs exactly that and is what CI runs, on

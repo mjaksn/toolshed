@@ -139,7 +139,7 @@ system picks, saving into a temporary directory, and take about two seconds.
 nothing to install; they run the bridge against a stand-in lamp on the
 loopback address, on ports the operating system picks, and take about sixteen
 seconds, or about twenty on Windows. `cd ublox-gps && bash ./check.sh` runs
-that tool's 97 unittest tests with nothing to install, pyserial included,
+that tool's 102 unittest tests with nothing to install, pyserial included,
 which the tool needs only to open a real port; they run its commands against
 a stand-in serial port that answers as a real receiver did, and take about a
 second. Every one of these was run in this checkout and passes.

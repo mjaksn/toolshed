@@ -903,6 +903,10 @@ HALVES = (
     ("Southern", 90, ("E", "SE", "S", "SW", "W")),
 )
 COLUMNS_ACROSS = 180 // COLUMN_DEGREES
+# Characters a piece of sky takes in a picture, and before the first piece,
+# the row's label.
+PICTURE_CELL = 4
+LABEL_WIDTH = 10
 PICTURE_NOTE = (
     "The same looks drawn flat, as the sky seen facing north and facing south,",
     "once for each measure and cut finer: 15 degrees of direction by 18 of",
@@ -918,13 +922,14 @@ class Sky:
 
     Built from GSV sentences, in which the receiver lists each satellite it
     expects to be up, where it is, and how strong its signal is, leaving the
-    strength empty for one it cannot hear. Each satellite in each listing is
-    one look at the piece of sky it was in. A satellite the receiver expects
-    but cannot hear is the evidence that something is in the way.
+    strength empty for one it cannot hear. Each satellite listed in a second
+    is one look at the piece of sky it was in, however many of its signals
+    the receiver lists it for. A satellite the receiver expects but cannot
+    hear is the evidence that something is in the way.
     """
 
     def __init__(self) -> None:
-        self.listings = 0
+        self.sentences = 0
         self.looks = 0
         self.satellites: set[tuple[str, str]] = set()
         # For each piece of sky: looks, looks heard, and the signals added up.
@@ -932,37 +937,78 @@ class Sky:
         # The same for the finer pieces the pictures are drawn from, by row
         # up from the horizon and column round from north.
         self.fine: dict[tuple[int, int], list[int]] = {}
-        # The signals of the listing now arriving, which comes as a numbered
-        # run of sentences. None until the first sentence of a run is seen,
-        # so that one joined part way through is not taken for a whole.
-        self._run: list[int] | None = None
+        # The listing now arriving, which comes as a numbered run of
+        # sentences: which listing it is, how many sentences it has, the one
+        # expected next, and its satellites so far. None between listings
+        # and once a sentence has gone missing, so that only whole listings
+        # count.
+        self._run: dict | None = None
+        # This second's satellites, from its whole listings, by system and
+        # number: elevation, azimuth and the strongest of its signals.
+        self._second: dict[tuple[str, str], list[int]] = {}
+        # This second's whole listings, each named by its system and signal.
+        self._listed: set[tuple[str, str]] = set()
 
     def feed(self, text: str) -> tuple[int, int, int] | None:
         """Take one valid sentence, of any kind.
 
-        When the sentence completes a listing, returns what the listing held:
-        how many satellites it placed in the sky, how many of those were
-        heard, and the strongest signal among them.
+        The second is ended by `end_second`, called when the sentences that
+        carry the time show one has passed. Where none of those come, a
+        listing that comes round again shows it instead, and then this ends
+        the second and returns what `end_second` would.
         """
         fields = nmea_fields(text)
         if len(fields[0]) != 5 or fields[0][2:] != "GSV" or len(fields) < 4:
             return None
-        self.listings += 1
-        if fields[2] == "1":
-            self._run = []
-        # Four fields a satellite follow the first four. NMEA 4.1 adds one
-        # more field after the last satellite, which this steps short of.
+        self.sentences += 1
+        system = fields[0][:2]
+        # Four fields a satellite follow the first four. NMEA 4.10 adds one
+        # more after the last satellite, naming the signal the listing is of,
+        # and lists a satellite heard on two signals in two listings.
+        signal = fields[-1] if (len(fields) - 4) % 4 == 1 else ""
+        name = (system, signal)
+        total = _number(fields[1], int)
+        number = _number(fields[2], int)
+        ended = None
+        if number == 1:
+            if name in self._listed:
+                ended = self.end_second()
+            self._run = {"name": name, "total": total, "next": 1, "satellites": []}
+        run = self._run
+        if run is None or (run["name"], run["total"], run["next"]) != (name, total, number):
+            self._run = None
+            return ended
+        run["next"] += 1
         for start in range(4, len(fields) - 3, 4):
-            number, elevation, azimuth, signal = fields[start : start + 4]
+            satellite, elevation, azimuth, strength = fields[start : start + 4]
             elevation = _number(elevation, int)
             azimuth = _number(azimuth, int)
             if elevation is None or azimuth is None or not 0 <= elevation <= 90:
                 continue
+            run["satellites"].append((satellite, elevation, azimuth, _number(strength, int) or 0))
+        if number == total:
+            self._run = None
+            self._listed.add(name)
+            for satellite, elevation, azimuth, strength in run["satellites"]:
+                place = self._second.setdefault((system, satellite), [elevation, azimuth, 0])
+                place[2] = max(place[2], strength)
+        return ended
+
+    def end_second(self) -> tuple[int, int, int] | None:
+        """Count the second's satellites as looks.
+
+        Returns what its listings held: how many satellites they placed in
+        the sky, how many of those were heard, and the strongest signal. None
+        when no whole listing came in the second.
+        """
+        if not self._listed:
+            return None
+        placed = list(self._second.items())
+        for (system, satellite), (elevation, azimuth, strength) in placed:
             band = 0 if elevation >= 60 else 1 if elevation >= 30 else 2
             direction = int((azimuth % 360 + 22.5) // 45) % 8
             row = min(elevation // ROW_DEGREES, ROWS_UP - 1)
             column = azimuth % 360 // COLUMN_DEGREES
-            strength = _number(signal, int) or 0
             for cell in (
                 self.cells.setdefault((band, direction), [0, 0, 0]),
                 self.fine.setdefault((row, column), [0, 0, 0]),
@@ -971,13 +1017,10 @@ class Sky:
                 cell[1] += 1 if strength else 0
                 cell[2] += strength
             self.looks += 1
-            self.satellites.add((fields[0][:2], number))
-            if self._run is not None:
-                self._run.append(strength)
-        if self._run is None or fields[2] != fields[1]:
-            return None
-        run, self._run = self._run, None
-        return len(run), sum(1 for strength in run if strength), max(run, default=0)
+            self.satellites.add((system, satellite))
+        self._second, self._listed = {}, set()
+        strengths = [strength for _, (_, _, strength) in placed]
+        return len(strengths), sum(1 for strength in strengths if strength), max(strengths, default=0)
 
     @staticmethod
     def _mark(cell: list[int] | None, value, width: int) -> str:
@@ -1003,15 +1046,17 @@ class Sky:
         lines = [f"{name} sky, {title}"]
         first = left // COLUMN_DEGREES
         for row in reversed(range(ROWS_UP)):
-            line = f"{row * ROW_DEGREES:>2} to {(row + 1) * ROW_DEGREES}  "
+            line = f"{row * ROW_DEGREES:>2} to {(row + 1) * ROW_DEGREES}".ljust(LABEL_WIDTH)
             for across in range(COLUMNS_ACROSS):
                 column = (first + across) % (360 // COLUMN_DEGREES)
-                line += self._mark(self.fine.get((row, column)), value, 4)
+                line += self._mark(self.fine.get((row, column)), value, PICTURE_CELL)
             lines.append(line)
-        # The compass points, each under the edge of the column it begins.
-        axis = [" "] * (10 + 4 * COLUMNS_ACROSS + 1)
+        # The compass points, evenly spread from one edge to the other, each
+        # centred on the edge between two pieces of sky.
+        across = PICTURE_CELL * COLUMNS_ACROSS
+        axis = [" "] * (LABEL_WIDTH + across + 1)
         for index, point in enumerate(points):
-            at = 10 + index * COLUMNS_ACROSS - len(point) // 2
+            at = LABEL_WIDTH + index * across // (len(points) - 1) - len(point) // 2
             axis[at : at + len(point)] = point
         lines.append("".join(axis).rstrip())
         return lines
@@ -1049,10 +1094,10 @@ def _duration(seconds: float) -> str:
 
 
 def _listing(fix: Fix, placed: int, heard: int, strongest: int) -> str:
-    """The line `sky` prints for each listing as it arrives.
+    """The line `sky` prints for each second.
 
-    The time and the fix that came with the listing, for something to watch
-    while the looks add up, then what the listing itself held.
+    The time and the fix, for something to watch while the looks add up,
+    then what the second's listings held, over every system they covered.
     """
     parts = ["no time yet" if fix.time is None else f"{fix.time} UTC"]
     if fix.fix == "none":
@@ -1082,33 +1127,39 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
     print(f"Listening {span}, then showing the sky.", file=out, flush=True)
     started = time.monotonic()
     lost = None
-    # The fix is followed only to have something to say on each line.
+    stopped = False
+    # The fix is followed to say when a second has ended, and to have
+    # something to say on each line.
     epochs = Epochs()
     last = Fix()
+
+    def show(fix: Fix, held: tuple[int, int, int] | None) -> None:
+        if held is not None and not args.silent:
+            print(_listing(fix, *held), file=out, flush=True)
+
+    def current() -> Fix:
+        now = epochs.so_far()
+        return last if now.time is None and now.fix == "none" else now
+
     try:
         for item in receiver.items(limit):
             if not isinstance(item, Nmea) or not item.valid:
                 continue
             ended = epochs.feed(item.text)
             if ended is not None:
+                # A u-blox receiver sends the listings after the sentences
+                # that carry the time, so a second that has ended has had
+                # all of its listings.
                 last = ended
-            listing = sky.feed(item.text)
-            if listing is None or args.silent:
-                continue
-            # A u-blox receiver sends the listing after the sentences that
-            # carry the fix, so the second now arriving already has it. One
-            # that sends the listing first has said nothing yet this second,
-            # and the second before stands in.
-            now = epochs.so_far()
-            if now.time is None and now.fix == "none":
-                now = last
-            print(_listing(now, *listing), file=out, flush=True)
+                show(ended, sky.end_second())
+            show(current(), sky.feed(item.text))
     except KeyboardInterrupt:
-        pass
+        stopped = True
     except OSError as error:
         # The port went away. What was gathered before it did is still worth
         # showing, and after hours of listening is most of the point.
         lost = error
+    show(current(), sky.end_second())
     if sky.looks:
         print(
             f"Listened for {_duration(time.monotonic() - started)}: "
@@ -1120,7 +1171,11 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
             print(line, file=out)
     if lost is not None:
         raise lost
-    if sky.listings == 0:
+    if stopped:
+        # Stopped by hand, so nothing is wrong with the receiver for the
+        # lack of a listing.
+        return 0
+    if sky.sentences == 0:
         raise Failure(
             "no GSV sentences arrived, which is where the satellites' places "
             "come from. nmea GSV on turns them on."
