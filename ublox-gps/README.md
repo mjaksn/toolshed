@@ -263,9 +263,16 @@ a first line that says `so far`, and then it carries on listening. It
 counts the second still arriving once that second ends, so a `p` pressed
 part way through one leaves it out. It works with `--silent` too, which
 makes it the way to look in on a long run without ending it. The key is
-read as it is pressed, without Enter, only when stdin is a terminal and
-the command is in the foreground of it, so a run in the background or with
-its input redirected ignores the keyboard.
+looked for as each sentence arrives, so a receiver that has stopped
+sending leaves it waiting until the next one does. It is read as it is
+pressed, without Enter, and only a lower case `p` counts. On Linux and
+macOS every other key typed while it listens is thrown away unseen, so
+nothing typed ahead reaches the shell when it ends. A run started in the
+background, or moved there with Ctrl+Z and `bg`, ignores the keyboard
+until it is brought back, and so on Linux and macOS does one with its input
+redirected. On Windows, a run with its input redirected from a file or a
+pipe ignores it too, but one redirected from `NUL` still reads the keys
+typed in its console window.
 
 Read as a real view, those would say the sky is open high in the north west
 and at middle height to the north east, and closed low down nearly all the
@@ -368,9 +375,10 @@ and before its line carried the fix: then it counted every list as it came
 and printed a line for each with the satellite counts alone. The present
 counting and line, stopping it with Ctrl+C, and losing the port part way
 were all tried only against the stand-in in the tests. So was `p`, with the
-keys handed in by the tests, and reading the key itself has been tried on a
-Linux terminal the tests make for it but not by pressing it on a real one,
-nor at all on Windows.
+keys handed in by the tests. Reading the key itself has been tried on a
+Linux terminal the tests make for it, but not by pressing it on a real
+one. On Windows only what it makes of the characters a console gives has
+been tried, against a stand-in console, and never a real one.
 
 Of the commands that change the receiver, `rate`, `model` and `nmea` were run
 against it too. Each change was read back and seen in what the receiver then
@@ -389,7 +397,7 @@ has been tried on a u-blox 6, on a UART, or on Linux or macOS.
 python3 -m unittest
 ```
 
-111 tests, standard library only, in about a second. They open no port and do
+116 tests, standard library only, in about a second. They open no port and do
 not need pyserial: each runs the command line against a stand-in port that
 answers UBX frames with the payloads the real receiver gave, copied in byte
 for byte. `check.sh` runs exactly that and is what CI runs, on

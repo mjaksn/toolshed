@@ -44,6 +44,7 @@ import json
 import math
 import os
 import re
+import signal
 import struct
 import sys
 import time
@@ -1161,26 +1162,81 @@ def _console_keys() -> str:
     typed = []
     while msvcrt.kbhit():
         key = msvcrt.getwch()
-        if key in ("\x00", "\xe0"):
-            # An arrow or function key, which comes as two characters. The
-            # second is an ordinary letter, so it is read here and dropped.
+        if key in ("\x00", "\xe0") and msvcrt.kbhit():
+            # An arrow or function key, which comes as two characters, both
+            # waiting at once. The second is an ordinary letter, so it is
+            # read here and dropped.
             msvcrt.getwch()
         elif key == "\x03":
             raise KeyboardInterrupt
-        else:
+        elif key != "\x00":
+            # Alone, "\xe0" is a real character, an a with a grave
+            # accent, which a French keyboard has a key for.
             typed.append(key)
     return "".join(typed)
 
 
-def _terminal_keys(fd: int) -> str:
-    """The keys pressed at a terminal since this was last called."""
-    typed = b""
-    while select.select([fd], [], [], 0)[0]:
-        chunk = os.read(fd, 64)
-        if not chunk:
-            break
-        typed += chunk
-    return typed.decode(errors="replace")
+@contextlib.contextmanager
+def _as_a_background_job_may():
+    """Hold back the signals that stop a background job touching its
+    terminal, so that if this is one, the touch fails instead."""
+    held = {signal.SIGTTIN, signal.SIGTTOU}
+    signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
+
+
+class _Terminal:
+    """A terminal taken over to read keys as they are pressed.
+
+    It can be moved to the background part way through, with Ctrl+Z and
+    then bg, where reading it or changing its settings would stop the whole
+    process until it was brought back. Then nothing is typed until it is,
+    and it is not put back on the way out: the shell has the terminal by
+    then, and puts back its own settings.
+    """
+
+    def __init__(self, fd: int, saved: list) -> None:
+        self.fd = fd
+        self.saved = saved
+        self.broken = False
+
+    def foreground(self) -> bool:
+        try:
+            return os.tcgetpgrp(self.fd) == os.getpgrp()
+        except OSError:
+            return False
+
+    def keys(self) -> str:
+        """What has been typed since this was last called."""
+        if self.broken or not self.foreground():
+            return ""
+        typed = b""
+        try:
+            with _as_a_background_job_may():
+                while select.select([self.fd], [], [], 0)[0]:
+                    chunk = os.read(self.fd, 64)
+                    if not chunk:
+                        break
+                    typed += chunk
+        except OSError:
+            # A terminal gone wrong costs the keys and nothing else: what
+            # has been gathered from the port is still worth showing. Moved
+            # to the background in the moment since the check is no fault.
+            self.broken = self.foreground()
+            return ""
+        return typed.decode(errors="replace")
+
+    def put_back(self) -> None:
+        if not self.foreground():
+            return
+        try:
+            with _as_a_background_job_may():
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+        except (OSError, termios.error):
+            pass
 
 
 @contextlib.contextmanager
@@ -1199,24 +1255,24 @@ def keyboard():
     if msvcrt is not None:
         yield _console_keys
         return
-    saved = None
+    terminal = None
     if termios is not None:
         fd = stdin.fileno()
         try:
             # Changing the settings of a terminal from the background stops
             # the process, which would stop a long run started with &.
             if os.tcgetpgrp(fd) == os.getpgrp():
-                saved = termios.tcgetattr(fd)
+                terminal = _Terminal(fd, termios.tcgetattr(fd))
                 tty.setcbreak(fd)
         except (OSError, termios.error):
-            saved = None
-    if saved is None:
+            terminal = None
+    if terminal is None:
         yield _nothing_typed
         return
     try:
-        yield lambda: _terminal_keys(fd)
+        yield terminal.keys
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        terminal.put_back()
 
 
 def cmd_sky(receiver: Receiver, args, out) -> int:
