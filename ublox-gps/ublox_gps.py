@@ -39,10 +39,12 @@ the tests included, works without it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import re
+import signal
 import struct
 import sys
 import time
@@ -55,6 +57,19 @@ try:
 except ImportError:
     serial = None
     list_ports = None
+
+# What reads a key the moment it is pressed: msvcrt on Windows, termios
+# everywhere else. Each platform has only one of them.
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+try:
+    import select
+    import termios
+    import tty
+except ImportError:
+    termios = None
 
 # The USB vendor id of u-blox, which is how a receiver on its own USB port is
 # told from every other serial port. One behind a USB to UART adapter carries
@@ -1127,6 +1142,176 @@ def _listing(fix: Fix, placed: int, heard: int, strongest: int) -> str:
     return "  ".join([*parts, sky])
 
 
+def _gathered(sky: Sky, seconds: float, so_far: bool = False) -> list[str]:
+    """What `sky` shows of what it has gathered: how long it listened and how
+    many looks that brought, then the tables if there were any."""
+    when = " so far" if so_far else ""
+    looks = f"{sky.looks} looks at {len(sky.satellites)} satellites."
+    lines = [f"Listened for {_duration(seconds)}{when}: {looks}"]
+    if sky.looks:
+        lines += ["", *sky.report()]
+    return lines
+
+
+def _nothing_typed() -> str:
+    return ""
+
+
+# The second of the two characters a Windows console gives for an arrow or
+# function key that comes after "\xe0": the arrows and the keys around them,
+# and F11 and F12, alone and with Shift, Ctrl or Alt. "\xe0" followed by
+# anything else is a real character, an a with a grave accent, which a French
+# keyboard has a key for, and then a key of its own.
+EXTENDED_KEYS = frozenset(
+    "HPKMGOIQRS"
+    "\x85\x86\x87\x88\x89\x8a\x8b\x8c"
+    "stuvw\x84\x8d\x91\x92\x93"
+    "\x97\x98\x99\x9b\x9d\x9f\xa0\xa1\xa2\xa3"
+)
+
+
+def _console_keys() -> str:
+    """The keys pressed at a Windows console since this was last called."""
+    typed = []
+    # A character read to see whether it finished a key, and found to be the
+    # start of the next one instead.
+    pending = None
+    while pending is not None or msvcrt.kbhit():
+        key = msvcrt.getwch() if pending is None else pending
+        pending = None
+        if key == "\x00":
+            # A function key, which comes as two characters, both waiting at
+            # once. The second is an ordinary character, so it is dropped.
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+            continue
+        if key == "\xe0" and msvcrt.kbhit():
+            after = msvcrt.getwch()
+            if after in EXTENDED_KEYS:
+                continue
+            # A real a with a grave accent, and then a key of its own, which
+            # may itself be the first half of an arrow or function key.
+            typed.append(key)
+            pending = after
+            continue
+        if key == "\x03":
+            raise KeyboardInterrupt
+        typed.append(key)
+    return "".join(typed)
+
+
+# What a terminal sends for a key that is not a character: Alt and a key
+# comes as escape and that key, an arrow or a keypad key as escape and a
+# short sequence. Any of them can hold a p that nobody typed as one.
+ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?", re.DOTALL)
+
+
+@contextlib.contextmanager
+def _reads_fail_in_background():
+    """Hold back the signal that stops a background job reading its
+    terminal, so that if this is one, the read fails instead.
+
+    Only reads: with the signal for writing held back, changing the
+    terminal's settings from the background would succeed, over the
+    shell's own.
+    """
+    held = {signal.SIGTTIN}
+    signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
+
+
+class _Terminal:
+    """A terminal, read for keys as they are pressed while this has it.
+
+    A run may start in the background, with &, or be moved there part way
+    through, with Ctrl+Z and then bg, and reading the terminal or changing
+    its settings from there would stop the whole process until it was
+    brought back. So it is left alone whenever this is not in the
+    foreground, and taken over each time this finds itself there: the first
+    time, and again after a stop, because a shell puts back its own settings
+    when a job stops and does not put the job's back when it resumes.
+    """
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        # The settings as they were before this first took the terminal.
+        self.saved: list | None = None
+        self.broken = False
+
+    def foreground(self) -> bool:
+        try:
+            return os.tcgetpgrp(self.fd) == os.getpgrp()
+        except OSError:
+            return False
+
+    def keys(self) -> str:
+        """What has been typed since this was last called."""
+        if self.broken or not self.foreground():
+            return ""
+        typed = b""
+        try:
+            now = termios.tcgetattr(self.fd)
+            if self.saved is None:
+                self.saved = now
+            if now[3] & (termios.ICANON | termios.ECHO):
+                tty.setcbreak(self.fd, termios.TCSANOW)
+            with _reads_fail_in_background():
+                while select.select([self.fd], [], [], 0)[0]:
+                    chunk = os.read(self.fd, 64)
+                    if not chunk:
+                        break
+                    typed += chunk
+        except (OSError, termios.error):
+            # A terminal gone wrong costs the keys and nothing else: what
+            # has been gathered from the port is still worth showing. Moved
+            # to the background in the moment since the check is no fault.
+            self.broken = self.foreground()
+            return ""
+        return ESCAPES.sub("", typed.decode(errors="replace"))
+
+    def put_back(self) -> None:
+        if self.saved is None or not self.foreground():
+            return
+        try:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+        except (OSError, termios.error):
+            pass
+
+
+@contextlib.contextmanager
+def keyboard():
+    """Read keys as they are pressed, without waiting for Enter.
+
+    Yields a function that returns whatever has been typed since it was last
+    called, and never waits. Nothing is ever typed unless stdin and stdout
+    are both a terminal: with the output going to a pager, the keys are the
+    pager's. A terminal is put back as it was on the way out.
+    """
+    stdin, stdout = sys.stdin, sys.stdout
+    if stdin is None or stdout is None or not (stdin.isatty() and stdout.isatty()):
+        yield _nothing_typed
+        return
+    if msvcrt is not None:
+        # Anything typed before the run began was not meant for it.
+        _console_keys()
+        yield _console_keys
+        return
+    if termios is None:
+        yield _nothing_typed
+        return
+    terminal = _Terminal(stdin.fileno())
+    try:
+        # Takes the terminal now, if this is in the foreground, and drops
+        # anything typed before the run began, which was not meant for it.
+        terminal.keys()
+        yield terminal.keys
+    finally:
+        terminal.put_back()
+
+
 def cmd_sky(receiver: Receiver, args, out) -> int:
     sky = Sky()
     limit = None if args.minutes is None else args.minutes * 60
@@ -1150,38 +1335,42 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
 
     items = iter(receiver.items(limit))
     try:
-        while True:
-            try:
-                item = next(items, None)
-            except OSError as error:
-                # The port went away. What was gathered before it did is
-                # still worth showing, and after hours of listening is most
-                # of the point.
-                lost = error
-                break
-            if item is None:
-                break
-            if not isinstance(item, Nmea) or not item.valid:
-                continue
-            ended = epochs.feed(item.text)
-            if ended is not None:
-                # A u-blox receiver sends the listings after the sentences
-                # that carry the time, so a second that has ended has had
-                # all of its listings.
-                last = ended
-                show(ended, sky.end_second())
-            show(current(), sky.feed(item.text))
+        # Inside the try, so that a second Ctrl+C, landing as the terminal
+        # is put back, still leaves the tables to be shown.
+        with args.keys() as typed:
+            while True:
+                try:
+                    item = next(items, None)
+                except OSError as error:
+                    # The port went away. What was gathered before it did
+                    # is still worth showing, and after hours of listening
+                    # is most of the point.
+                    lost = error
+                    break
+                if item is None:
+                    break
+                # Keys are looked for as each sentence arrives, which with a
+                # receiver sending is many times a second. The second still
+                # arriving is not in what this shows: it counts once it ends.
+                if "p" in typed():
+                    for line in _gathered(sky, time.monotonic() - started, so_far=True):
+                        print(line, file=out)
+                    print(file=out, flush=True)
+                if not isinstance(item, Nmea) or not item.valid:
+                    continue
+                ended = epochs.feed(item.text)
+                if ended is not None:
+                    # A u-blox receiver sends the listings after the
+                    # sentences that carry the time, so a second that has
+                    # ended has had all of its listings.
+                    last = ended
+                    show(ended, sky.end_second())
+                show(current(), sky.feed(item.text))
     except KeyboardInterrupt:
         stopped = True
     show(current(), sky.end_second())
     if sky.looks:
-        print(
-            f"Listened for {_duration(time.monotonic() - started)}: "
-            f"{sky.looks} looks at {len(sky.satellites)} satellites.",
-            file=out,
-        )
-        print(file=out)
-        for line in sky.report():
+        for line in _gathered(sky, time.monotonic() - started):
             print(line, file=out)
     if lost is not None:
         raise lost
@@ -1545,7 +1734,12 @@ def build_parser() -> argparse.ArgumentParser:
     sky.add_argument(
         "--silent",
         action="store_true",
-        help="print nothing while listening, only the tables at the end",
+        help="print no line for each second while listening, only the tables, "
+        "at the end or on p",
+    )
+    sky.epilog = (
+        "While it listens, press p to show what it has gathered so far, as it "
+        "would at the end. It then carries on listening."
     )
 
     add("info", cmd_info, "Show what the receiver is and how it is set up.")
@@ -1584,10 +1778,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None, opener=open_port, lister=serial_ports, out=None) -> int:
+def main(argv=None, opener=open_port, lister=serial_ports, out=None, keys=keyboard) -> int:
     out = sys.stdout if out is None else out
     args = build_parser().parse_args(argv)
     args.lister = lister
+    args.keys = keys
     port = None
     try:
         if args.function is cmd_ports:
