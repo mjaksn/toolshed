@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import struct
 import sys
@@ -1087,10 +1089,14 @@ class Sky:
 
 
 def _duration(seconds: float) -> str:
-    if seconds < 120:
-        return f"{seconds:.0f} seconds"
-    if seconds < 7200:
-        return f"{seconds / 60:.0f} minutes"
+    """A length of time as a person would say it, rounded before the unit
+    is chosen so that 119.6 seconds is 2 minutes and not 120 seconds."""
+    if round(seconds, 1) < 10:
+        return f"{seconds:.1f} seconds"
+    if round(seconds) < 120:
+        return f"{round(seconds)} seconds"
+    if round(seconds / 60) < 120:
+        return f"{round(seconds / 60)} minutes"
     return f"{seconds / 3600:.1f} hours"
 
 
@@ -1142,8 +1148,19 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
         now = epochs.so_far()
         return last if now.time is None and now.fix == "none" else now
 
+    items = iter(receiver.items(limit))
     try:
-        for item in receiver.items(limit):
+        while True:
+            try:
+                item = next(items, None)
+            except OSError as error:
+                # The port went away. What was gathered before it did is
+                # still worth showing, and after hours of listening is most
+                # of the point.
+                lost = error
+                break
+            if item is None:
+                break
             if not isinstance(item, Nmea) or not item.valid:
                 continue
             ended = epochs.feed(item.text)
@@ -1156,10 +1173,6 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
             show(current(), sky.feed(item.text))
     except KeyboardInterrupt:
         stopped = True
-    except OSError as error:
-        # The port went away. What was gathered before it did is still worth
-        # showing, and after hours of listening is most of the point.
-        lost = error
     show(current(), sky.end_second())
     if sky.looks:
         print(
@@ -1172,20 +1185,23 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
             print(line, file=out)
     if lost is not None:
         raise lost
-    if stopped:
-        # Stopped by hand, so nothing is wrong with the receiver for the
-        # lack of a listing.
-        return 0
     if sky.sentences == 0:
-        raise Failure(
+        problem = (
             "no GSV sentences arrived, which is where the satellites' places "
             "come from. nmea GSV on turns them on."
         )
-    if sky.looks == 0:
-        raise Failure(
-            "the receiver listed no satellite with a place in the sky. It "
-            "learns where they are from the first ones it hears."
+    elif sky.looks == 0:
+        problem = (
+            "the receiver placed no satellite in the sky. It learns where "
+            "they are from the first ones it hears."
         )
+    else:
+        return 0
+    if not stopped:
+        raise Failure(problem)
+    # Stopped by hand, which is no failure, but the reason there is nothing
+    # to show is still worth knowing.
+    print(f"ublox_gps: nothing to show, as {problem}", file=sys.stderr)
     return 0
 
 
@@ -1454,8 +1470,8 @@ def cmd_ubx(receiver: Receiver, args, out) -> int:
 
 def _positive(text: str) -> float:
     value = float(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be more than zero")
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a number more than zero")
     return value
 
 
@@ -1582,6 +1598,13 @@ def main(argv=None, opener=open_port, lister=serial_ports, out=None) -> int:
         return args.function(Receiver(port), args, out)
     except Failure as failure:
         print(f"ublox_gps: {failure}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        # Whatever was reading the output has stopped, as head does once it
+        # has its lines. Nothing more can be said there, and Python would
+        # complain on the way out when it tried to flush what is left.
+        if out is sys.stdout:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 1
     except OSError as error:
         # What pyserial raises when the port goes away, as when it is unplugged.

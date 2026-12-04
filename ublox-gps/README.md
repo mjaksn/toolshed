@@ -165,12 +165,14 @@ once for each of two signals, as newer receivers do, is still one look, and
 heard if either signal was. A list that arrives with a sentence missing is
 left out rather than taken for a whole one.
 
-While it listens it prints a line each time the receiver reports, once a
-second unless it has been told otherwise, so there is something to watch:
-the time, the fix, where that puts the receiver, its height and
-speed, its heading when it is moving, how many satellites the fix used, and
-then, over every satellite system the receiver lists, how many satellites it
-placed in the sky, how many of those it heard, and the strongest signal.
+While it listens it prints a line for each report that brought a whole
+list of satellites, which a u-blox receiver sends once a second unless it
+has been told otherwise, so there is something to watch. The line comes as
+the next report begins, once that one is known to be complete. It gives the
+time, the fix, where that puts the receiver, its height and speed, its
+heading when it is moving, how many satellites the fix used, and then, over
+every satellite system the receiver lists, how many satellites it placed in
+the sky, how many of those it heard, and the strongest signal.
 
 ```
 12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  HDOP 0.9  4 used, 4 of 11 heard, strongest 43 dBHz
@@ -286,10 +288,11 @@ How much to make of it:
   opposite arrives from a satellite that is in fact hidden, usually weakened.
 
 It reads the GSV sentences, which a u-blox receiver sends by default, and
-says so if none arrive. The receiver lists a satellite only once it knows
-where to expect it, which it learns from the satellites it hears, so one
-started from cold lists few at first and more over its first quarter of an
-hour.
+says so if none arrive. The receiver can list a satellite it hears before
+it knows where that satellite is, and leaves its place empty; `sky` counts
+only the ones it places. It works out where they are from the satellites it
+hears, so one started from cold places few at first and more over its first
+quarter of an hour.
 
 ## Which receiver it really is
 
@@ -372,7 +375,7 @@ has been tried on a u-blox 6, on a UART, or on Linux or macOS.
 python3 -m unittest
 ```
 
-102 tests, standard library only, in about a second. They open no port and do
+105 tests, standard library only, in about a second. They open no port and do
 not need pyserial: each runs the command line against a stand-in port that
 answers UBX frames with the payloads the real receiver gave, copied in byte
 for byte. `check.sh` runs exactly that and is what CI runs, on

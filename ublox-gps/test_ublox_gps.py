@@ -551,6 +551,23 @@ class SkyTests(unittest.TestCase):
         spoken = [ublox_gps._duration(seconds) for seconds in (90, 600, 5400, 43200)]
         self.assertEqual(spoken, ["90 seconds", "10 minutes", "90 minutes", "12.0 hours"])
 
+    def test_durations_are_rounded_before_the_unit_is_chosen(self):
+        edges = (0, 0.06, 9.94, 9.96, 119.4, 119.6, 7169, 7199)
+        spoken = [ublox_gps._duration(seconds) for seconds in edges]
+        self.assertEqual(
+            spoken,
+            [
+                "0.0 seconds",
+                "0.1 seconds",
+                "9.9 seconds",
+                "10 seconds",
+                "119 seconds",
+                "2 minutes",
+                "119 minutes",
+                "2.0 hours",
+            ],
+        )
+
 
 class FramingTests(unittest.TestCase):
     def test_ubx_frames_match_the_ones_u_center_sends(self):
@@ -1205,11 +1222,11 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         lines = out.splitlines()
         self.assertEqual(
-            lines[0], "Listening for 0 seconds, or until Ctrl+C, then showing the sky."
+            lines[0], "Listening for 0.1 seconds, or until Ctrl+C, then showing the sky."
         )
         # A line for each second, then the tables.
         self.assertEqual(lines[1:3], [SKY_LINE_OF_THE_BURST] * 2)
-        self.assertRegex(lines[3], r"^Listened for \d+ seconds: 22 looks at 11 satellites\.$")
+        self.assertRegex(lines[3], r"^Listened for \d+\.\d seconds: 22 looks at 11 satellites\.$")
         self.assertEqual(lines[4], "")
         self.assertEqual(lines[5:], sky_of_the_burst())
 
@@ -1240,7 +1257,7 @@ class CommandTests(unittest.TestCase):
         code, out, _ = run(arguments, FakeReceiver(stream=stream))
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        self.assertTrue(lines[0].startswith("Listening for 0 seconds"))
+        self.assertTrue(lines[0].startswith("Listening for 0.1 seconds"))
         self.assertIn("22 looks at 11 satellites", lines[1])
         self.assertEqual(lines[2], "")
         self.assertEqual(lines[3:], sky_of_the_burst())
@@ -1257,10 +1274,43 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(lines[4:], sky_of_the_burst())
 
     def test_sky_stopped_before_any_listing_is_not_a_failure(self):
-        port = FakeReceiver(stream=NO_FIX)
+        # But it still says why there is nothing to show.
+        port = FakeReceiver()
         port.read = mock.Mock(side_effect=[NO_FIX, KeyboardInterrupt])
         code, out, err = run(["sky"], port)
-        self.assertEqual((code, out, err), (0, "Listening until Ctrl+C, then showing the sky.\n", ""))
+        self.assertEqual((code, out), (0, "Listening until Ctrl+C, then showing the sky.\n"))
+        self.assertEqual(
+            err,
+            "ublox_gps: nothing to show, as no GSV sentences arrived, which is where "
+            "the satellites' places come from. nmea GSV on turns them on.\n",
+        )
+        port = FakeReceiver()
+        unplaced = sentence("GPGSV,1,1,01,04,,,28")
+        port.read = mock.Mock(side_effect=[unplaced, KeyboardInterrupt])
+        code, out, err = run(["sky", "--silent"], port)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to show, as the receiver placed no satellite", err)
+
+    def test_sky_minutes_must_be_a_real_length_of_time(self):
+        for minutes in ("nan", "inf", "0", "-1"):
+            with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
+                run(["sky", "--minutes", minutes])
+            self.assertEqual(raised.exception.code, 2, minutes)
+
+    def test_output_that_stops_being_read_is_not_a_lost_port(self):
+        class Closed(io.StringIO):
+            def write(self, text: str) -> int:
+                if "heard" in text:
+                    raise BrokenPipeError(32, "Broken pipe")
+                return super().write(text)
+
+        port = FakeReceiver(stream=b"".join(burst()) * 3)
+        closed, err = Closed(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = ublox_gps.main(["sky"], opener=lambda name, baud: port, lister=lambda: [USB], out=closed)
+        self.assertEqual((code, err.getvalue()), (1, ""))
+        self.assertTrue(port.closed)
+        self.assertEqual(closed.getvalue(), "Listening until Ctrl+C, then showing the sky.\n")
 
     def test_sky_shows_what_it_has_when_the_port_is_lost(self):
         port = FakeReceiver(stream=b"".join(burst()), hang_up=True)
@@ -1282,7 +1332,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(
             out.splitlines()[1:], ["no time yet  no fix  no satellite placed in the sky yet"]
         )
-        self.assertIn("no satellite with a place in the sky", err)
+        self.assertIn("the receiver placed no satellite in the sky", err)
 
     def test_a_command_is_required(self):
         with self.assertRaises(SystemExit) as raised:
