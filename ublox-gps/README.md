@@ -18,7 +18,7 @@ has been told otherwise:
 ```
 no time yet  no fix
 2026-12-02 12:35:18 UTC  no fix  4 satellites in view
-2026-12-02 12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  8 satellites used, 11 in view  HDOP 0.9
+2026-12-02 12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  4 satellites used, 11 in view  HDOP 0.9
 ```
 
 The position is latitude and longitude in decimal degrees, south and west
@@ -158,15 +158,16 @@ send it.
 
 A receiver knows where each satellite ought to be, and says how strongly it
 hears each one, so what it cannot hear outlines what is in the way. `sky`
-gathers that up. Each second, every satellite the receiver lists is one look
-at the piece of sky that satellite was in, and the sky is cut into eight
-directions by three bands of height above the horizon. A satellite listed
+gathers that up. Each time the receiver reports, every satellite it lists is
+one look at the piece of sky that satellite was in, and the sky is cut into
+eight directions by three bands of height above the horizon. A satellite listed
 once for each of two signals, as newer receivers do, is still one look, and
 heard if either signal was. A list that arrives with a sentence missing is
 left out rather than taken for a whole one.
 
-While it listens it prints a line each second, so there is something to
-watch: the time, the fix, where that puts the receiver, its height and
+While it listens it prints a line each time the receiver reports, once a
+second unless it has been told otherwise, so there is something to watch:
+the time, the fix, where that puts the receiver, its height and
 speed, its heading when it is moving, how many satellites the fix used, and
 then, over every satellite system the receiver lists, how many satellites it
 placed in the sky, how many of those it heard, and the strongest signal.
@@ -347,11 +348,12 @@ position out of this file.
 `sky` was run against it for a couple of minutes at a time, and never for
 the hours it is meant for; the tables and pictures above are made-up
 satellites, not that run, which keeps the view from a real place out of
-this file. Stopping it with Ctrl+C, and losing the port part way, were
-tried only against the stand-in in the tests. So was the line it prints each
-second in its present form: on the real receiver that line was seen only
-before the fix was added to it, when it came once for each list and gave the
-satellite counts alone.
+this file. Those runs came before it counted the way it does now, one look
+for each satellite each time the receiver reports, from whole lists only,
+and before its line carried the fix: then it counted every list as it came
+and printed a line for each with the satellite counts alone. The present
+counting and line, stopping it with Ctrl+C, and losing the port part way
+were all tried only against the stand-in in the tests.
 
 Of the commands that change the receiver, `rate`, `model` and `nmea` were run
 against it too. Each change was read back and seen in what the receiver then

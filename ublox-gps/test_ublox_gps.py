@@ -275,8 +275,8 @@ def run(arguments: list[str], port: FakeReceiver | None = None, ports=(USB,)):
     return code, out.getvalue(), err.getvalue()
 
 
-# The line `sky` prints as the burst's listing arrives: the fix the burst
-# carries, then what the listing held.
+# The line `sky` prints for the burst: the fix it carries, then what its
+# listing held.
 SKY_LINE_OF_THE_BURST = (
     "12:35:19 UTC  3D fix  48.117300, 11.516667  545.4 m  0.5 km/h  heading 84  "
     "HDOP 0.9  4 used, 4 of 11 heard, strongest 43 dBHz"
@@ -1207,7 +1207,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(
             lines[0], "Listening for 0 seconds, or until Ctrl+C, then showing the sky."
         )
-        # A line for each listing as it arrives, then the tables.
+        # A line for each second, then the tables.
         self.assertEqual(lines[1:3], [SKY_LINE_OF_THE_BURST] * 2)
         self.assertRegex(lines[3], r"^Listened for \d+ seconds: 22 looks at 11 satellites\.$")
         self.assertEqual(lines[4], "")

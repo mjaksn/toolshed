@@ -922,9 +922,10 @@ class Sky:
 
     Built from GSV sentences, in which the receiver lists each satellite it
     expects to be up, where it is, and how strong its signal is, leaving the
-    strength empty for one it cannot hear. Each satellite listed in a second
-    is one look at the piece of sky it was in, however many of its signals
-    the receiver lists it for. A satellite the receiver expects but cannot
+    strength empty for one it cannot hear. Each satellite listed in one of
+    the receiver's reports, which this calls a second as `Epochs` does, is
+    one look at the piece of sky it was in, however many of its signals the
+    receiver lists it for. A satellite the receiver expects but cannot
     hear is the evidence that something is in the way.
     """
 
@@ -1094,7 +1095,7 @@ def _duration(seconds: float) -> str:
 
 
 def _listing(fix: Fix, placed: int, heard: int, strongest: int) -> str:
-    """The line `sky` prints for each second.
+    """The line `sky` prints each time the receiver reports.
 
     The time and the fix, for something to watch while the looks add up,
     then what the second's listings held, over every system they covered.
