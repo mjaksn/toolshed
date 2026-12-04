@@ -12,8 +12,8 @@ A u-blox receiver speaks two protocols on the same port at once, and this
 uses each for what it is good at:
 
 - NMEA, lines of text such as ``$GPGGA,...*48``, which the receiver sends
-  unasked once a second. ``watch``, ``fix`` and ``raw`` only listen to these,
-  and send nothing.
+  unasked once a second. ``watch``, ``fix``, ``raw`` and ``sky`` only listen
+  to these, and send nothing.
 - UBX, binary frames: two sync bytes, a class and an id, a length, a payload
   and a two byte checksum. A frame with an empty payload asks for the current
   value of a setting, and one with a payload sets it. A setting is answered
@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import struct
 import sys
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 try:
     import serial
@@ -448,13 +450,21 @@ class Epochs:
         return done
 
     def _end(self) -> Fix:
-        fix = self._fix
+        fix = self._settled(self._fix)
+        self._begin()
+        return fix
+
+    def _settled(self, fix: Fix) -> Fix:
+        """Fill in what only the sentences taken together can say."""
         if self._valid:
             fix.fix = {2: "2d", 3: "3d"}.get(self._dimensions, "yes")
         if self._in_view:
             fix.sats_in_view = sum(self._in_view.values())
-        self._begin()
         return fix
+
+    def so_far(self) -> Fix:
+        """What the second now arriving adds up to, before it has ended."""
+        return self._settled(replace(self._fix))
 
     @staticmethod
     def _stamp_of(kind: str, fields: list[str]) -> str | None:
@@ -532,6 +542,18 @@ class Epochs:
             self._fix.date = f"{year:04d}-{month:02d}-{day:02d}"
 
 
+def _place(fix: Fix) -> list[str]:
+    """The kind of fix, then where it is, how high and how fast."""
+    parts = [{"2d": "2D fix", "3d": "3D fix"}.get(fix.fix, "fix")]
+    if fix.lat is not None and fix.lon is not None:
+        parts.append(f"{fix.lat:.6f}, {fix.lon:.6f}")
+    if fix.alt_m is not None:
+        parts.append(f"{fix.alt_m:.1f} m")
+    if fix.speed_kmh is not None:
+        parts.append(f"{fix.speed_kmh:.1f} km/h")
+    return parts
+
+
 def describe(fix: Fix) -> str:
     """One line for a person: the time, then the fix or the lack of one."""
     if fix.time is None:
@@ -545,13 +567,7 @@ def describe(fix: Fix) -> str:
         if fix.sats_in_view is not None:
             parts.append(f"{fix.sats_in_view} satellites in view")
         return "  ".join(parts)
-    parts.append({"2d": "2D fix", "3d": "3D fix"}.get(fix.fix, "fix"))
-    if fix.lat is not None and fix.lon is not None:
-        parts.append(f"{fix.lat:.6f}, {fix.lon:.6f}")
-    if fix.alt_m is not None:
-        parts.append(f"{fix.alt_m:.1f} m")
-    if fix.speed_kmh is not None:
-        parts.append(f"{fix.speed_kmh:.1f} km/h")
+    parts += _place(fix)
     if fix.sats_used is not None:
         used = f"{fix.sats_used} satellites used"
         if fix.sats_in_view is not None:
@@ -872,6 +888,323 @@ def cmd_fix(receiver: Receiver, args, out) -> int:
     raise Failure(f"no fix within {args.timeout:g} seconds")
 
 
+# The sky as `sky` divides it: eight directions, each 45 degrees wide and
+# centred on its compass point, by three bands of elevation above the horizon.
+DIRECTIONS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+BANDS = ((60, 90), (30, 60), (0, 30))
+# The finer division its pictures use: 15 degrees of direction, which is 24
+# columns right round, by 18 of elevation, which is five rows.
+COLUMN_DEGREES = 15
+ROW_DEGREES = 18
+ROWS_UP = 90 // ROW_DEGREES
+# The two pictures, each half of the way round: the direction its left edge
+# is at, and the compass points along it, left to right, a quarter of the
+# picture apart. Facing north, west is on the left. Facing south, east is.
+HALVES = (
+    ("Northern", 270, ("W", "NW", "N", "NE", "E")),
+    ("Southern", 90, ("E", "SE", "S", "SW", "W")),
+)
+COLUMNS_ACROSS = 180 // COLUMN_DEGREES
+# Characters a piece of sky takes in a picture, and before the first piece,
+# the row's label.
+PICTURE_CELL = 4
+LABEL_WIDTH = 10
+PICTURE_NOTE = (
+    "The same looks drawn flat, as the sky seen facing north and facing south,",
+    "once for each measure and cut finer: 15 degrees of direction by 18 of",
+    "elevation. The horizon runs along the bottom and straight up is the top",
+    "row. The top is stretched: the sky overhead is one small patch, drawn",
+    "here as wide as the horizon, so one satellite passing overhead can mark",
+    "several columns.",
+)
+
+
+class Sky:
+    """How well satellites were heard, by where in the sky they were.
+
+    Built from GSV sentences, in which the receiver lists each satellite it
+    expects to be up, where it is, and how strong its signal is, leaving the
+    strength empty for one it cannot hear. Each satellite listed in one of
+    the receiver's reports, which this calls a second as `Epochs` does, is
+    one look at the piece of sky it was in, however many of its signals the
+    receiver lists it for. A satellite the receiver expects but cannot
+    hear is the evidence that something is in the way.
+    """
+
+    def __init__(self) -> None:
+        self.sentences = 0
+        self.looks = 0
+        self.satellites: set[tuple[str, str]] = set()
+        # For each piece of sky: looks, looks heard, and the signals added up.
+        self.cells: dict[tuple[int, int], list[int]] = {}
+        # The same for the finer pieces the pictures are drawn from, by row
+        # up from the horizon and column round from north.
+        self.fine: dict[tuple[int, int], list[int]] = {}
+        # The listing now arriving, which comes as a numbered run of
+        # sentences: which listing it is, how many sentences it has, the one
+        # expected next, and its satellites so far. None between listings
+        # and once a sentence has gone missing, so that only whole listings
+        # count.
+        self._run: dict | None = None
+        # This second's satellites, from its whole listings, by system and
+        # number: elevation, azimuth and the strongest of its signals.
+        self._second: dict[tuple[str, str], list[int]] = {}
+        # This second's whole listings, each named by its system and signal.
+        self._listed: set[tuple[str, str]] = set()
+
+    def feed(self, text: str) -> tuple[int, int, int] | None:
+        """Take one valid sentence, of any kind.
+
+        The second is ended by `end_second`, called when the sentences that
+        carry the time show one has passed. Where none of those come, a
+        listing that comes round again shows it instead, and then this ends
+        the second and returns what `end_second` would.
+        """
+        fields = nmea_fields(text)
+        if len(fields[0]) != 5 or fields[0][2:] != "GSV" or len(fields) < 4:
+            return None
+        self.sentences += 1
+        system = fields[0][:2]
+        # Four fields a satellite follow the first four. NMEA 4.10 adds one
+        # more after the last satellite, naming the signal the listing is of,
+        # and lists a satellite heard on two signals in two listings.
+        signal = fields[-1] if (len(fields) - 4) % 4 == 1 else ""
+        name = (system, signal)
+        total = _number(fields[1], int)
+        number = _number(fields[2], int)
+        ended = None
+        if number == 1:
+            if name in self._listed:
+                ended = self.end_second()
+            self._run = {"name": name, "total": total, "next": 1, "satellites": []}
+        run = self._run
+        if run is None or (run["name"], run["total"], run["next"]) != (name, total, number):
+            self._run = None
+            return ended
+        run["next"] += 1
+        for start in range(4, len(fields) - 3, 4):
+            satellite, elevation, azimuth, strength = fields[start : start + 4]
+            elevation = _number(elevation, int)
+            azimuth = _number(azimuth, int)
+            if elevation is None or azimuth is None or not 0 <= elevation <= 90:
+                continue
+            run["satellites"].append((satellite, elevation, azimuth, _number(strength, int) or 0))
+        if number == total:
+            self._run = None
+            self._listed.add(name)
+            for satellite, elevation, azimuth, strength in run["satellites"]:
+                place = self._second.setdefault((system, satellite), [elevation, azimuth, 0])
+                place[2] = max(place[2], strength)
+        return ended
+
+    def end_second(self) -> tuple[int, int, int] | None:
+        """Count the second's satellites as looks.
+
+        Returns what its listings held: how many satellites they placed in
+        the sky, how many of those were heard, and the strongest signal. None
+        when no whole listing came in the second.
+        """
+        if not self._listed:
+            return None
+        placed = list(self._second.items())
+        for (system, satellite), (elevation, azimuth, strength) in placed:
+            band = 0 if elevation >= 60 else 1 if elevation >= 30 else 2
+            direction = int((azimuth % 360 + 22.5) // 45) % 8
+            row = min(elevation // ROW_DEGREES, ROWS_UP - 1)
+            column = azimuth % 360 // COLUMN_DEGREES
+            for cell in (
+                self.cells.setdefault((band, direction), [0, 0, 0]),
+                self.fine.setdefault((row, column), [0, 0, 0]),
+            ):
+                cell[0] += 1
+                cell[1] += 1 if strength else 0
+                cell[2] += strength
+            self.looks += 1
+            self.satellites.add((system, satellite))
+        self._second, self._listed = {}, set()
+        strengths = [strength for _, (_, _, strength) in placed]
+        return len(strengths), sum(1 for strength in strengths if strength), max(strengths, default=0)
+
+    @staticmethod
+    def _mark(cell: list[int] | None, value, width: int) -> str:
+        """What one piece of sky shows: a dot, a dash or its number."""
+        if cell is None:
+            return f"{'.':>{width}}"
+        if cell[1] == 0:
+            return f"{'-':>{width}}"
+        return f"{value(cell):>{width}}"
+
+    def _grid(self, title: str, value) -> list[str]:
+        lines = [title, " " * 10 + "".join(f"{name:>5}" for name in DIRECTIONS)]
+        for band, (low, high) in enumerate(BANDS):
+            row = f"{low:>2} to {high}  "
+            for direction in range(len(DIRECTIONS)):
+                row += self._mark(self.cells.get((band, direction)), value, 5)
+            lines.append(row)
+        return lines
+
+    def _picture(self, half: tuple, title: str, value) -> list[str]:
+        """One half of the sky, flat: direction across, elevation up."""
+        name, left, points = half
+        lines = [f"{name} sky, {title}"]
+        first = left // COLUMN_DEGREES
+        for row in reversed(range(ROWS_UP)):
+            line = f"{row * ROW_DEGREES:>2} to {(row + 1) * ROW_DEGREES}".ljust(LABEL_WIDTH)
+            for across in range(COLUMNS_ACROSS):
+                column = (first + across) % (360 // COLUMN_DEGREES)
+                line += self._mark(self.fine.get((row, column)), value, PICTURE_CELL)
+            lines.append(line)
+        # The compass points, evenly spread from one edge to the other, each
+        # centred on the edge between two pieces of sky.
+        across = PICTURE_CELL * COLUMNS_ACROSS
+        axis = [" "] * (LABEL_WIDTH + across + 1)
+        for index, point in enumerate(points):
+            at = LABEL_WIDTH + index * across // (len(points) - 1) - len(point) // 2
+            axis[at : at + len(point)] = point
+        lines.append("".join(axis).rstrip())
+        return lines
+
+    def report(self) -> list[str]:
+        """How strong the signal was and how often there was one, each as a
+        table of the whole sky and as a finer picture of each half of it."""
+        measures = (
+            ("signal when heard, in dBHz", lambda cell: round(cell[2] / cell[1])),
+            ("share of looks heard, in percent", lambda cell: round(100 * cell[1] / cell[0])),
+        )
+        lines = self._grid(
+            "Signal when heard, in dBHz, by direction and elevation in degrees",
+            measures[0][1],
+        )
+        lines += ["", *self._grid("Share of looks heard, in percent", measures[1][1])]
+        lines += ["", *PICTURE_NOTE]
+        for title, value in measures:
+            for half in HALVES:
+                lines += ["", *self._picture(half, title, value)]
+        lines += [
+            "",
+            "A dot is sky no satellite was listed in.",
+            "A dash is sky where one was listed and never heard.",
+        ]
+        return lines
+
+
+def _duration(seconds: float) -> str:
+    """A length of time as a person would say it, rounded before the unit
+    is chosen so that 119.6 seconds is 2 minutes and not 120 seconds."""
+    if round(seconds, 1) < 10:
+        return f"{seconds:.1f} seconds"
+    if round(seconds) < 120:
+        return f"{round(seconds)} seconds"
+    if round(seconds / 60) < 120:
+        return f"{round(seconds / 60)} minutes"
+    return f"{seconds / 3600:.1f} hours"
+
+
+def _listing(fix: Fix, placed: int, heard: int, strongest: int) -> str:
+    """The line `sky` prints each time the receiver reports.
+
+    The time and the fix, for something to watch while the looks add up,
+    then what the second's listings held, over every system they covered.
+    """
+    parts = ["no time yet" if fix.time is None else f"{fix.time} UTC"]
+    if fix.fix == "none":
+        parts.append("no fix")
+    else:
+        parts += _place(fix)
+        # A receiver leaves the heading out when it is hardly moving.
+        if fix.course is not None:
+            parts.append(f"heading {fix.course:.0f}")
+        if fix.hdop is not None:
+            parts.append(f"HDOP {fix.hdop:.1f}")
+    if not placed:
+        parts.append("no satellite placed in the sky yet")
+        return "  ".join(parts)
+    sky = f"{heard} of {placed} heard"
+    if fix.fix != "none" and fix.sats_used is not None:
+        sky = f"{fix.sats_used} used, {sky}"
+    if heard:
+        sky += f", strongest {strongest} dBHz"
+    return "  ".join([*parts, sky])
+
+
+def cmd_sky(receiver: Receiver, args, out) -> int:
+    sky = Sky()
+    limit = None if args.minutes is None else args.minutes * 60
+    span = "until Ctrl+C" if limit is None else f"for {_duration(limit)}, or until Ctrl+C"
+    print(f"Listening {span}, then showing the sky.", file=out, flush=True)
+    started = time.monotonic()
+    lost = None
+    stopped = False
+    # The fix is followed to say when a second has ended, and to have
+    # something to say on each line.
+    epochs = Epochs()
+    last = Fix()
+
+    def show(fix: Fix, held: tuple[int, int, int] | None) -> None:
+        if held is not None and not args.silent:
+            print(_listing(fix, *held), file=out, flush=True)
+
+    def current() -> Fix:
+        now = epochs.so_far()
+        return last if now.time is None and now.fix == "none" else now
+
+    items = iter(receiver.items(limit))
+    try:
+        while True:
+            try:
+                item = next(items, None)
+            except OSError as error:
+                # The port went away. What was gathered before it did is
+                # still worth showing, and after hours of listening is most
+                # of the point.
+                lost = error
+                break
+            if item is None:
+                break
+            if not isinstance(item, Nmea) or not item.valid:
+                continue
+            ended = epochs.feed(item.text)
+            if ended is not None:
+                # A u-blox receiver sends the listings after the sentences
+                # that carry the time, so a second that has ended has had
+                # all of its listings.
+                last = ended
+                show(ended, sky.end_second())
+            show(current(), sky.feed(item.text))
+    except KeyboardInterrupt:
+        stopped = True
+    show(current(), sky.end_second())
+    if sky.looks:
+        print(
+            f"Listened for {_duration(time.monotonic() - started)}: "
+            f"{sky.looks} looks at {len(sky.satellites)} satellites.",
+            file=out,
+        )
+        print(file=out)
+        for line in sky.report():
+            print(line, file=out)
+    if lost is not None:
+        raise lost
+    if sky.sentences == 0:
+        problem = (
+            "no GSV sentences arrived, which is where the satellites' places "
+            "come from. nmea GSV on turns them on."
+        )
+    elif sky.looks == 0:
+        problem = (
+            "the receiver placed no satellite in the sky. It learns where "
+            "they are from the first ones it hears."
+        )
+    else:
+        return 0
+    if not stopped:
+        raise Failure(problem)
+    # Stopped by hand, which is no failure, but the reason there is nothing
+    # to show is still worth knowing.
+    print(f"ublox_gps: nothing to show, as {problem}", file=sys.stderr)
+    return 0
+
+
 def _ask(receiver: Receiver, message: tuple[int, int], decode, payload: bytes = b""):
     """A decoded setting, or None when the receiver will not give it."""
     try:
@@ -1137,8 +1470,8 @@ def cmd_ubx(receiver: Receiver, args, out) -> int:
 
 def _positive(text: str) -> float:
     value = float(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be more than zero")
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a number more than zero")
     return value
 
 
@@ -1202,6 +1535,19 @@ def build_parser() -> argparse.ArgumentParser:
     raw = add("raw", cmd_raw, "Print everything the receiver sends, as it sends it.")
     add_limits(raw, "sentences")
 
+    sky = add("sky", cmd_sky, "Show which way the receiver's view of the sky is open.")
+    sky.add_argument(
+        "--minutes",
+        type=_positive,
+        help="listen this long. Left out, it listens until Ctrl+C. Either "
+        "way it then shows what it gathered.",
+    )
+    sky.add_argument(
+        "--silent",
+        action="store_true",
+        help="print nothing while listening, only the tables at the end",
+    )
+
     add("info", cmd_info, "Show what the receiver is and how it is set up.")
     add("sats", cmd_sats, "List the satellites the receiver is tracking.")
 
@@ -1252,6 +1598,13 @@ def main(argv=None, opener=open_port, lister=serial_ports, out=None) -> int:
         return args.function(Receiver(port), args, out)
     except Failure as failure:
         print(f"ublox_gps: {failure}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        # Whatever was reading the output has stopped, as head does once it
+        # has its lines. Nothing more can be said there, and Python would
+        # complain on the way out when it tried to flush what is left.
+        if out is sys.stdout:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 1
     except OSError as error:
         # What pyserial raises when the port goes away, as when it is unplugged.
