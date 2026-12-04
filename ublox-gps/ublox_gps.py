@@ -1173,8 +1173,12 @@ EXTENDED_KEYS = frozenset(
 def _console_keys() -> str:
     """The keys pressed at a Windows console since this was last called."""
     typed = []
-    while msvcrt.kbhit():
-        key = msvcrt.getwch()
+    # A character read to see whether it finished a key, and found to be the
+    # start of the next one instead.
+    pending = None
+    while pending is not None or msvcrt.kbhit():
+        key = msvcrt.getwch() if pending is None else pending
+        pending = None
         if key == "\x00":
             # A function key, which comes as two characters, both waiting at
             # once. The second is an ordinary character, so it is dropped.
@@ -1185,12 +1189,21 @@ def _console_keys() -> str:
             after = msvcrt.getwch()
             if after in EXTENDED_KEYS:
                 continue
+            # A real a with a grave accent, and then a key of its own, which
+            # may itself be the first half of an arrow or function key.
             typed.append(key)
-            key = after
+            pending = after
+            continue
         if key == "\x03":
             raise KeyboardInterrupt
         typed.append(key)
     return "".join(typed)
+
+
+# What a terminal sends for a key that is not a character: Alt and a key
+# comes as escape and that key, an arrow or a keypad key as escape and a
+# short sequence. Any of them can hold a p that nobody typed as one.
+ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?", re.DOTALL)
 
 
 @contextlib.contextmanager
@@ -1257,7 +1270,7 @@ class _Terminal:
             # to the background in the moment since the check is no fault.
             self.broken = self.foreground()
             return ""
-        return typed.decode(errors="replace")
+        return ESCAPES.sub("", typed.decode(errors="replace"))
 
     def put_back(self) -> None:
         if self.saved is None or not self.foreground():
@@ -1282,6 +1295,8 @@ def keyboard():
         yield _nothing_typed
         return
     if msvcrt is not None:
+        # Anything typed before the run began was not meant for it.
+        _console_keys()
         yield _console_keys
         return
     if termios is None:
@@ -1319,8 +1334,10 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
         return last if now.time is None and now.fix == "none" else now
 
     items = iter(receiver.items(limit))
-    with args.keys() as typed:
-        try:
+    try:
+        # Inside the try, so that a second Ctrl+C, landing as the terminal
+        # is put back, still leaves the tables to be shown.
+        with args.keys() as typed:
             while True:
                 try:
                     item = next(items, None)
@@ -1349,8 +1366,8 @@ def cmd_sky(receiver: Receiver, args, out) -> int:
                     last = ended
                     show(ended, sky.end_second())
                 show(current(), sky.feed(item.text))
-        except KeyboardInterrupt:
-            stopped = True
+    except KeyboardInterrupt:
+        stopped = True
     show(current(), sky.end_second())
     if sky.looks:
         for line in _gathered(sky, time.monotonic() - started):
@@ -1717,7 +1734,8 @@ def build_parser() -> argparse.ArgumentParser:
     sky.add_argument(
         "--silent",
         action="store_true",
-        help="print nothing while listening, only the tables at the end",
+        help="print no line for each second while listening, only the tables, "
+        "at the end or on p",
     )
     sky.epilog = (
         "While it listens, press p to show what it has gathered so far, as it "
