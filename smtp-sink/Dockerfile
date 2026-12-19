@@ -2,10 +2,10 @@
 #
 #     docker build -t smtp-sink:local .
 #
-# The base is pinned by version and digest. 3.14.7 rather than anything newer
-# because every later 3.14 slim image was published too recently to use; move
-# both together when bumping it.
-FROM python:3.14.7-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d
+# The base is pinned by version and digest. 3.14.10 rather than anything newer
+# because 3.14.11 was published too recently to use; move both together when
+# bumping it.
+FROM python:3.14.10-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
 # Unbuffered because stdout here is a pipe, and the line the sink prints for
 # each message would otherwise sit in a buffer instead of reaching docker logs.
