@@ -9,6 +9,11 @@ a repository of its own goes in here.
 
 ## What is in here
 
+- [AudioViz](AudioViz/), a music visualizer in one HTML file, in the style
+  of the old feedback visualizers: it listens to a microphone, another browser
+  tab such as the Spotify web player, or an audio file, and draws with WebGL 2,
+  with eight presets, per-preset colour palettes and adjustable onset
+  detection. No dependencies.
 - [BasicUpsAdapter](BasicUpsAdapter/), an HTTP adapter for a CyberPower UPS on
   Linux: it reports what `pwrstat` knows and can shut the machine down, both
   behind a static key. Node, no dependencies.
