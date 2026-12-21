@@ -15,9 +15,15 @@ ENV PYTHONUNBUFFERED=1 \
 # A user of its own, and a directory it owns for the log. A named volume
 # mounted on /data takes that ownership when it is first created; a host
 # directory mounted there has to be writable by uid 10001 instead.
+#
+# pip goes too. The sink uses only the standard library, so nothing installs
+# anything at run time, and the packages pip vendors otherwise show up in a
+# vulnerability scan of the image as findings that no rebuild of the sink
+# fixes.
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin sink \
     && mkdir /data \
-    && chown sink /data
+    && chown sink /data \
+    && python -m pip uninstall --yes --quiet --root-user-action=ignore pip
 
 # The one file the sink needs. The tests and anything else in this directory
 # stay out of the image.
